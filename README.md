@@ -157,6 +157,89 @@ Alternatively, copy `.env.example` to `.env` and fill in your keys:
 cp .env.example .env
 ```
 
+### Alpaca live trading credentials (read-only by default)
+
+TradingAgents can pull market data and an account snapshot from
+[Alpaca](https://alpaca.markets) so reports reflect your real account
+context. **Order placement is intentionally disabled in code** — even
+with `allow_order_placement: true` set, the client refuses to submit
+orders. Live trading requires a separate human-confirmation flow that
+this app does not provide.
+
+#### What you get
+
+- Read-only OHLCV bars from Alpaca's market data API (use as a primary
+  or fallback vendor for `get_stock_data`).
+- A read-only account snapshot (status, equity, cash, buying power,
+  open positions) appended to each run's report.
+- A provenance manifest under `alpaca` in the JSON run summary
+  recording which mode was used and that order placement is disabled.
+
+#### Setup on macOS
+
+1. Generate API keys at <https://app.alpaca.markets>. Use the **Live
+   Trading** dashboard for live keys, or the **Paper Trading**
+   dashboard for paper keys. The two are not interchangeable — a paper
+   key will not authenticate against the live URL.
+2. Add the keys to your `.env` file at the repo root:
+   ```bash
+   ALPACA_API_KEY=PK...
+   ALPACA_SECRET_KEY=...
+   # Legacy header names are accepted as fallbacks:
+   # APCA_API_KEY_ID=PK...
+   # APCA_API_SECRET_KEY=...
+   ```
+   Or export them in your shell:
+   ```bash
+   export ALPACA_API_KEY=PK...
+   export ALPACA_SECRET_KEY=...
+   ```
+   On macOS, persist them in `~/.zshrc` (or `~/.bash_profile` for bash):
+   ```bash
+   echo 'export ALPACA_API_KEY=PK...' >> ~/.zshrc
+   echo 'export ALPACA_SECRET_KEY=...' >> ~/.zshrc
+   source ~/.zshrc
+   ```
+3. Copy the example config and run a dry-run to verify wiring:
+   ```bash
+   python scaffold/run.py --config scaffold/configs/live_with_alpaca.yaml --dry-run
+   ```
+4. Verify your credentials work read-only without running the full
+   agent graph:
+   ```python
+   from tradingagents.dataflows.alpaca import AlpacaClient, load_alpaca_settings
+
+   settings = load_alpaca_settings({"alpaca": {"enabled": True, "mode": "live"}})
+   print(AlpacaClient(settings).verify_connection())
+   ```
+
+#### Config flags (under `alpaca:` in your YAML)
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Master switch — when false, nothing else takes effect. |
+| `mode` | `"paper"` | `"paper"` (paper-api.alpaca.markets) or `"live"` (api.alpaca.markets). |
+| `use_for_market_data` | `false` | If true, `alpaca` becomes a vendor option for `get_stock_data`. Add it to `data_vendors.core_stock_apis` (e.g. `"alpaca,yfinance"`) to actually route through it. |
+| `use_for_account_snapshot` | `false` | If true, the scaffold appends an account snapshot section + JSON block to each run. |
+| `allow_order_placement` | `false` | **MUST stay false.** The client refuses orders even when this is true; flipping it does not enable trading. |
+| `trading_base_url` | `null` | Override only for proxies / sandboxes; defaults to the documented URL for the chosen mode. |
+| `market_data_base_url` | `null` | Override only for proxies / sandboxes; defaults to `https://data.alpaca.markets`. |
+
+#### Safety contract
+
+- The Alpaca client (`tradingagents/dataflows/alpaca.py`) does not
+  expose any method that creates, replaces, or cancels orders. The
+  vestigial `submit_order()` always raises `AlpacaOrderPlacementDisabled`.
+- Credentials are read from environment variables only and never logged.
+- The data-source manifest written to the run JSON records that order
+  placement is inactive, regardless of config.
+
+#### Optional: `alpaca-py` SDK
+
+This repo uses `requests` directly for Alpaca to avoid an extra
+dependency. If you have `alpaca-py` installed for other tooling, that's
+fine — this module does not import it.
+
 ### CLI Usage
 
 Launch the interactive CLI:

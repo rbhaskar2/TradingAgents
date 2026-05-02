@@ -28,6 +28,14 @@ import yaml
 from dotenv import load_dotenv
 
 from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.dataflows.alpaca import (
+    AlpacaAuthError,
+    AlpacaClient,
+    AlpacaConfigError,
+    alpaca_data_source_manifest,
+    format_account_snapshot,
+    load_alpaca_settings,
+)
 from tradingagents.graph.trading_graph import TradingAgentsGraph
 
 # Local module — post-processing custom roles (options/macro/valuation).
@@ -86,6 +94,8 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         cfg["checkpoint_enabled"] = yaml_cfg["checkpoint_enabled"]
     if "output_language" in yaml_cfg:
         cfg["output_language"] = yaml_cfg["output_language"]
+    if "alpaca" in yaml_cfg:
+        cfg["alpaca"] = {**cfg.get("alpaca", {}), **(yaml_cfg["alpaca"] or {})}
 
     run = yaml_cfg.get("run", {})
     output_dir = Path(run.get("output_dir", "scaffold/runs"))
@@ -267,6 +277,63 @@ def _extract_reports(final_state: Any) -> dict[str, Any]:
     return reports
 
 
+def _maybe_alpaca_snapshot(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Pull an Alpaca account snapshot if config asks for one.
+
+    Returns None if Alpaca is disabled or the account-snapshot toggle is
+    off. Otherwise returns a dict with at least a ``manifest`` and
+    optionally ``snapshot_md`` / ``account_snapshot`` / ``positions`` /
+    ``error``. Errors never abort the run — they are surfaced in the
+    output instead, which matches the rest of the scaffold's
+    "be loud, never crash" approach.
+    """
+    try:
+        settings = load_alpaca_settings(cfg)
+    except AlpacaConfigError as exc:
+        print(f"[scaffold] alpaca config error: {exc}", file=sys.stderr)
+        return None
+    if not settings.enabled:
+        return None
+    used_for: list[str] = []
+    if settings.use_for_market_data:
+        used_for.append("market_data")
+    if settings.use_for_account_snapshot:
+        used_for.append("account_snapshot")
+    manifest = alpaca_data_source_manifest(settings, used_for=used_for)
+    block: dict[str, Any] = {"manifest": manifest}
+
+    if not settings.use_for_account_snapshot:
+        return block
+
+    if not settings.has_credentials:
+        block["error"] = (
+            "Alpaca credentials missing. Set ALPACA_API_KEY / "
+            "ALPACA_SECRET_KEY (or APCA_API_KEY_ID / APCA_API_SECRET_KEY)."
+        )
+        print(f"[scaffold] {block['error']}", file=sys.stderr)
+        return block
+
+    try:
+        client = AlpacaClient(settings)
+        summary = client.verify_connection()
+        positions = client.get_positions()
+    except AlpacaAuthError as exc:
+        block["error"] = str(exc)
+        print(f"[scaffold] alpaca auth failed: {exc}", file=sys.stderr)
+        return block
+    except Exception as exc:  # noqa: BLE001 — never let snapshot failure tank the run
+        block["error"] = repr(exc)
+        print(
+            f"[scaffold] alpaca snapshot failed: {exc!r}", file=sys.stderr
+        )
+        return block
+
+    block["account_snapshot"] = summary
+    block["positions"] = positions
+    block["snapshot_md"] = format_account_snapshot(summary, positions)
+    return block
+
+
 def _render_markdown(
     ticker: str,
     trade_date: str,
@@ -322,6 +389,7 @@ def _render_markdown(
         "investment_plan": "Research manager — investment plan",
         "trader_investment_plan": "Trader — investment plan",
         "final_trade_decision": "Risk judge — final trade decision",
+        "alpaca_account_snapshot": "Alpaca account snapshot (read-only)",
     })
     for key, title in section_titles.items():
         if key in reports and isinstance(reports[key], str) and reports[key].strip():
@@ -402,6 +470,11 @@ def run(config_path: Path, dry_run: bool = False) -> int:
         decision_summary = _summarize_decision(decision)
         reports = _extract_reports(final_state)
 
+        alpaca_block = _maybe_alpaca_snapshot(cfg)
+        if alpaca_block:
+            if alpaca_block.get("snapshot_md"):
+                reports["alpaca_account_snapshot"] = alpaca_block["snapshot_md"]
+
         custom_results: list[Any] = []
         if spec.custom_agents:
             try:
@@ -441,6 +514,14 @@ def run(config_path: Path, dry_run: bool = False) -> int:
             "reports": reports,
             "final_state": _to_jsonable(final_state),
         }
+        if alpaca_block:
+            payload["alpaca"] = alpaca_block.get("manifest", {})
+            if "account_snapshot" in alpaca_block:
+                payload["alpaca"]["account_snapshot"] = alpaca_block["account_snapshot"]
+            if "positions" in alpaca_block:
+                payload["alpaca"]["positions"] = alpaca_block["positions"]
+            if "error" in alpaca_block:
+                payload["alpaca"]["error"] = alpaca_block["error"]
         with open(out_json, "w") as f:
             json.dump(payload, f, indent=2, default=str)
         print(f"[scaffold] wrote {out_json.relative_to(REPO_ROOT)}")
