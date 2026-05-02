@@ -202,6 +202,8 @@ There are **two layers** of agents in the scaffold:
    - `insider_trading` — Form 4 officer/director transactions
      analyst. Default uses yfinance's mirror of Yahoo Finance insider
      data; setting `FINNHUB_API_KEY` or `SEC_API_KEY` is detected.
+   - `simulation` — scenario / Monte Carlo price-path analyst. See
+     [Simulation agent](#simulation-agent) below for details.
    Each enabled role appends a Markdown section and a `reports.<role>_report`
    entry to the JSON. If a feed has no data for the role on the given
    ticker, the section still renders — clearly tagged with a
@@ -216,6 +218,7 @@ There are **two layers** of agents in the scaffold:
        - congress_trading
        - whale_activity
        - insider_trading
+       - simulation
      # Optional per-role provider hint, recorded on the run output.
      providers:
        congress_trading: "stub"      # or "quiverquant" / "capitoltrades"
@@ -224,8 +227,85 @@ There are **two layers** of agents in the scaffold:
    ```
 
    See `configs/live_with_custom_agents.yaml` for a copy-pastable
-   example. Set `enabled: []` (or omit the block) for behaviour
-   identical to earlier scaffold versions.
+   example (the bundled batch config enables `simulation` by default).
+   Set `enabled: []` (or omit the block) for behaviour identical to
+   earlier scaffold versions.
+
+### Simulation agent
+
+The `simulation` role produces a *scenario research artifact* for each
+ticker — bear/base/bull price targets and Monte Carlo percentiles
+(p5 / p25 / p50 / p75 / p95) over three horizons (1 week, 1 month,
+3 months) — together with a factor-impact breakdown that lists which
+upstream reports the simulation could draw on. It is **not a forecast**
+and **not a trade recommendation**; the prompt explicitly forbids
+buy/sell/hold language.
+
+**How it works.** The numerical bands are computed in pure Python
+(`random` + `math`, no extra dependencies):
+
+1. Pull ~6 months of daily closes from yfinance (`history(period="6mo")`)
+   and compute the annualized close-to-close volatility (252-day scaling).
+2. Run *N* geometric-Brownian-motion paths (`monte_carlo_paths`,
+   default 2000) for each horizon's trading-day count
+   (`1_week=5`, `1_month=21`, `3_months=63`) with neutral drift.
+3. Take percentiles of the terminal-price distribution. Bear / base /
+   bull are p10 / p50 / p90 by convention.
+4. Ask the configured LLM to write a narrative around those numbers,
+   citing each available factor (news, macro, socio-economic,
+   technicals, fundamentals, sentiment, idiosyncratic-company-risk)
+   from the upstream reports. The LLM is told **not to change** the
+   numbers — only to describe them and the uncertainty.
+
+If the volatility input is unavailable (yfinance returns nothing,
+fewer than 20 closes, or the user sets `volatility_source: heuristic`)
+the simulation falls back to a fixed 30 % annualized vol and labels
+the report **"Simulation degraded"** so the conservative bands aren't
+mistaken for calibrated estimates.
+
+**Configuration.** Under `custom_agents.simulation`:
+
+```yaml
+custom_agents:
+  enabled: ["simulation"]    # also accepted in addition to others
+  simulation:
+    horizons: ["1_week", "1_month", "3_months"]
+    monte_carlo_paths: 2000          # 500–10000 is sensible
+    volatility_source: "yfinance"    # or "heuristic"
+    include_factor_impacts: true
+    random_seed: 1729                # any int — fixed for reproducibility
+```
+
+**Outputs.** When `simulation` runs you get three artifacts:
+
+- `reports.simulation_report` — the LLM Markdown narrative (in both
+  the `*.json` and `*.md` files).
+- `reports.simulation_data` — the structured payload (JSON), with
+  `inputs`, `horizons.<name>.{scenarios, percentiles}`,
+  `factor_impacts`, `caveats`, and `config`. Only present in the
+  `*.json`.
+- A top-level `simulation` key in the `*.json` mirrors
+  `reports.simulation_data` so `jq '.simulation.horizons'` works
+  without diving through `reports`.
+
+The Markdown report also includes a compact per-horizon table after
+the narrative so the numbers are easy to skim.
+
+**Caveats.** The simulation is a *research illustration*, not a
+forecast. Geometric Brownian motion assumes log-normal returns and
+constant volatility — real markets have fat tails, regime shifts, and
+event-driven jumps that this model does not see. There is no
+options-implied vol, no live macro feed, and no calibrated drift. Read
+the bands as a *what-if* range, not a probability statement about the
+future.
+
+```bash
+# Quick batch run with the simulation enabled
+python scaffold/run.py --config scaffold/configs/live_with_custom_agents.yaml
+
+# Inspect just the per-horizon percentiles for a written run
+ls -t scaffold/runs/NVDA_*.json | head -1 | xargs jq '.simulation.horizons'
+```
 
    **Portfolio-batch guidance.** When running across a multi-symbol
    portfolio (e.g. via `run_portfolio_tradingagents.sh`), enabling
