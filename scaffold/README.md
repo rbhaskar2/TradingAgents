@@ -38,6 +38,41 @@ cp .env.example .env
 # then edit .env and set the key for whichever provider you'll use
 ```
 
+### Installing from `/tmp/tradingagents_alpaca_update.zip`
+
+If you were given a zip update (e.g. from a colleague or a pinned
+build), unpack it on top of a fresh checkout and reinstall:
+
+```bash
+# From the repo root, after `git clone` or pulling main:
+unzip -o /tmp/tradingagents_alpaca_update.zip -d .
+
+# Reinstall the package so the new files are picked up:
+pip install -e .
+pip install pyyaml python-dotenv requests
+```
+
+The `requests` install is a no-op if it is already pulled in by the
+upstream package — listing it explicitly here keeps the
+`alpaca_quote.py` smoke test usable in minimal environments.
+
+### Alpaca credentials
+
+If you plan to use the Alpaca integration (live data + account snapshot,
+or the `alpaca_quote.py` smoke test), add the following to your `.env`
+file at the repo root:
+
+```bash
+ALPACA_API_KEY=PK...        # from https://app.alpaca.markets
+ALPACA_SECRET_KEY=...
+# Legacy header-style names are accepted as fallbacks:
+# APCA_API_KEY_ID=PK...
+# APCA_API_SECRET_KEY=...
+```
+
+Order placement is **disabled in code** regardless of which keys you
+set — every endpoint exposed here is read-only.
+
 ### Required API keys
 
 Set the key matching `llm.provider` in your config. Only one is required.
@@ -170,12 +205,43 @@ There are **two layers** of agents in the scaffold:
 ## Validating the install
 
 ```bash
-# Library tests (92 tests, no network, no API keys required).
+# Library tests (no network, no API keys required).
 python -m pytest tests/ -q
 
 # Smoke check: imports + config merge work end-to-end.
 python scaffold/run.py --dry-run
 ```
+
+### Quote-test (Alpaca credentials smoke test)
+
+`scaffold/alpaca_quote.py` is a tiny, read-only CLI that fetches the
+latest NBBO quote for one or more tickers. It uses the same Alpaca
+credentials and module the live-data integration uses, so a successful
+quote print confirms your credentials, network path, and install all
+work:
+
+```bash
+# Single ticker
+python scaffold/alpaca_quote.py UNH
+
+# Several tickers in one call
+python scaffold/alpaca_quote.py NVDA AAPL TSLA
+
+# Force the paper endpoint association (defaults to live)
+python scaffold/alpaca_quote.py --mode paper UNH
+```
+
+Behaviour:
+
+- Loads `.env` from the repo root automatically when `python-dotenv`
+  is installed; otherwise reads the same env vars (`ALPACA_API_KEY` /
+  `ALPACA_SECRET_KEY`, with `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`
+  as fallbacks).
+- Exits non-zero with a clear stderr message if credentials, config,
+  or required dependencies are missing.
+- Does **not** place orders. The Alpaca client raises
+  `AlpacaOrderPlacementDisabled` if any order-submission code path is
+  reached, by design.
 
 ## Caveats
 
