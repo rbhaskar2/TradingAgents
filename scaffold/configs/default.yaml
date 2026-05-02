@@ -60,11 +60,27 @@ output_language: "English"
 # using the same LLM provider/model configured above. They produce extra
 # Markdown sections in the report and extra entries under reports.* in
 # the JSON. Available roles:
-#   - options    — derivatives / options chain analyst (yfinance options)
-#   - macro      — macro / sector context analyst (yfinance metadata)
-#   - valuation  — equity valuation analyst (yfinance multiples)
+#   - options          — derivatives / options chain analyst (yfinance options)
+#   - macro            — macro / sector context analyst (yfinance metadata)
+#   - valuation        — equity valuation analyst (yfinance multiples)
+#   - congress_trading — STOCK Act / congressional buying-trend analyst.
+#                        Default provider is "stub" (data-unavailable);
+#                        set QUIVER_API_KEY / CAPITOLTRADES_API_KEY for
+#                        a future paid client.
+#   - whale_activity   — institutional / large-holder / unusual-volume
+#                        analyst. Default provider is yfinance's free
+#                        institutional-holders + volume snapshot; set
+#                        WHALE_WISDOM_API_KEY or UNUSUAL_WHALES_API_KEY
+#                        for a future paid client.
+#   - insider_trading  — Form 4 officer/director transactions analyst.
+#                        Default provider is yfinance's mirror of Yahoo
+#                        Finance insider data; set FINNHUB_API_KEY or
+#                        SEC_API_KEY for a future paid client.
 # Leave the list empty to keep behaviour identical to earlier scaffold
-# versions. If yfinance has no data for a role on a given ticker, that
-# role still produces a clearly-labelled "Data unavailable" section.
+# versions. If a role has no data on a given ticker, it still produces a
+# clearly-labelled "Data unavailable" section — never fabricated trades.
 custom_agents:
   enabled: []
+  # Optional per-role provider hints, recorded on the run output for
+  # auditability. See live_with_custom_agents.yaml for examples.
+  providers: {}

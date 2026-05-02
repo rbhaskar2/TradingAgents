@@ -59,6 +59,9 @@ class RunSpec:
     # Post-processing roles run after the LangGraph completes. Empty list
     # means "stay on the four built-in analysts only" — backward-compatible.
     custom_agents: list[str]
+    # Optional per-role provider mapping (e.g. {"insider_trading": "finnhub"}).
+    # Recorded on the run output so users can audit which source was used.
+    custom_agents_providers: dict[str, Any]
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -114,6 +117,12 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
                 f"[scaffold] unknown custom_agents.enabled entry: {role!r} — "
                 f"known roles: {sorted(CUSTOM_ROLE_REGISTRY)}\n"
             )
+    custom_providers = custom_block.get("providers", {}) or {}
+    if not isinstance(custom_providers, dict):
+        sys.stderr.write(
+            "[scaffold] custom_agents.providers must be a mapping; ignoring.\n"
+        )
+        custom_providers = {}
 
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
@@ -124,6 +133,7 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         debug=bool(run.get("debug", True)),
         output_dir=output_dir,
         custom_agents=custom_enabled,
+        custom_agents_providers=custom_providers,
     )
     return cfg, spec
 
@@ -455,6 +465,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 "trade_date": spec.trade_date,
                 "selected_analysts": spec.selected_analysts,
                 "custom_agents": spec.custom_agents,
+                "custom_agents_providers": spec.custom_agents_providers,
                 "data_vendors": cfg["data_vendors"],
             },
             indent=2,
@@ -502,6 +513,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     trade_date=spec.trade_date,
                     llm=custom_llm,
                     base_reports=reports,
+                    providers_cfg=spec.custom_agents_providers,
                 )
                 for res in custom_results:
                     reports[res.report_key] = res.text
@@ -524,6 +536,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     "role": r.role,
                     "report_key": r.report_key,
                     "data_available": r.data_available,
+                    "provider": r.provider,
                 }
                 for r in custom_results
             ],

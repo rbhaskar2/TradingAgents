@@ -1,5 +1,5 @@
 # Example "everything on" config: all four built-in analysts plus the
-# three post-processing custom roles. Use this when you want the longest
+# six post-processing custom roles. Use this when you want the longest
 # possible report; it is also the slowest / most expensive to run.
 
 run:
@@ -30,5 +30,35 @@ output_language: "English"
 
 # Post-processing roles run after the graph completes. Drop any of these
 # to skip its section; an empty list disables custom roles entirely.
+#
+# Available roles:
+#   - options          — derivatives / options chain analyst
+#   - macro            — macro / sector context analyst
+#   - valuation        — equity valuation analyst
+#   - congress_trading — STOCK Act / congressional flow analyst
+#   - whale_activity   — institutional / large-holder / unusual flow
+#   - insider_trading  — Form 4 officer/director transactions
+#
+# Roles that need a paid provider (congress_trading) degrade to a
+# clearly-labelled "Data unavailable" section when no API key is set.
 custom_agents:
-  enabled: ["options", "macro", "valuation"]
+  enabled:
+    - options
+    - macro
+    - valuation
+    - congress_trading
+    - whale_activity
+    - insider_trading
+  # Optional per-role provider hint. Today the value is recorded on the
+  # output for auditability; future PRs can dispatch on it to swap in a
+  # paid client. Recognised provider keys are documented per role:
+  #   congress_trading: stub | quiverquant | capitoltrades
+  #                     env keys: QUIVER_API_KEY, CAPITOLTRADES_API_KEY
+  #   whale_activity:   yfinance | whalewisdom | unusualwhales
+  #                     env keys: WHALE_WISDOM_API_KEY, UNUSUAL_WHALES_API_KEY
+  #   insider_trading:  yfinance | finnhub | sec_edgar
+  #                     env keys: FINNHUB_API_KEY, SEC_API_KEY
+  providers:
+    congress_trading: "stub"
+    whale_activity: "yfinance"
+    insider_trading: "yfinance"

@@ -119,11 +119,12 @@ Each successful run writes two files under `runs/`, both stamped
     plus `investment_debate_state` and `risk_debate_state` (bull/bear
     and risk team back-and-forth) and `messages` (the LangGraph message
     trail, JSON-normalized). When `custom_agents.enabled` is set, the
-    enabled roles add `options_report`, `macro_report`, and/or
-    `valuation_report` here too.
-  - `custom_agents` — list of `{role, report_key, data_available}`
-    entries describing which post-processing roles ran and whether
-    yfinance returned usable data for each.
+    enabled roles add `options_report`, `macro_report`,
+    `valuation_report`, `congress_trading_report`,
+    `whale_activity_report`, and/or `insider_trading_report` here too.
+  - `custom_agents` — list of `{role, report_key, data_available, provider}`
+    entries describing which post-processing roles ran, whether the
+    upstream feed returned usable data, and which provider was used.
   - `final_state` — the entire LangGraph `final_state` dict, best-effort
     converted to JSON (pydantic models → `model_dump()`, LangChain
     messages → `{type, name, content}`, anything else → `repr()`). Use
@@ -188,19 +189,51 @@ There are **two layers** of agents in the scaffold:
      option chain when available).
    - `macro` — macro / sector analyst (uses yfinance ticker metadata).
    - `valuation` — equity-valuation analyst (uses yfinance multiples).
+   - `congress_trading` — STOCK Act / congressional buying-trend analyst.
+     No zero-key public feed ships with the scaffold; setting
+     `QUIVER_API_KEY` or `CAPITOLTRADES_API_KEY` is detected (a future
+     PR can wire a real client). Until then this role always renders
+     a clearly-labelled "Data unavailable" structural section — it
+     never fabricates filings, names, or transaction sizes.
+   - `whale_activity` — institutional / large-holder / unusual-volume
+     analyst. Default uses yfinance's free institutional-holders +
+     volume snapshot; setting `WHALE_WISDOM_API_KEY` or
+     `UNUSUAL_WHALES_API_KEY` is detected for future paid clients.
+   - `insider_trading` — Form 4 officer/director transactions
+     analyst. Default uses yfinance's mirror of Yahoo Finance insider
+     data; setting `FINNHUB_API_KEY` or `SEC_API_KEY` is detected.
    Each enabled role appends a Markdown section and a `reports.<role>_report`
-   entry to the JSON. If yfinance has no data for the role on the given
+   entry to the JSON. If a feed has no data for the role on the given
    ticker, the section still renders — clearly tagged with a
    **"Data unavailable"** caveat — and the overall run does not fail.
 
    ```yaml
    custom_agents:
-     enabled: ["options", "macro", "valuation"]
+     enabled:
+       - options
+       - macro
+       - valuation
+       - congress_trading
+       - whale_activity
+       - insider_trading
+     # Optional per-role provider hint, recorded on the run output.
+     providers:
+       congress_trading: "stub"      # or "quiverquant" / "capitoltrades"
+       whale_activity: "yfinance"    # or "whalewisdom" / "unusualwhales"
+       insider_trading: "yfinance"   # or "finnhub" / "sec_edgar"
    ```
 
    See `configs/live_with_custom_agents.yaml` for a copy-pastable
    example. Set `enabled: []` (or omit the block) for behaviour
    identical to earlier scaffold versions.
+
+   **Portfolio-batch guidance.** When running across a multi-symbol
+   portfolio (e.g. via `run_portfolio_tradingagents.sh`), enabling
+   `congress_trading`, `whale_activity`, and `insider_trading` by
+   default is fine: every section degrades to a structural
+   "Data unavailable" placeholder if no provider is configured, so a
+   batch never breaks on missing keys. Disable a role only if you
+   want to shorten the report or save LLM tokens.
 
 ## Validating the install
 
