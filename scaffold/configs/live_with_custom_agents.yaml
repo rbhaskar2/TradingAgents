@@ -1,6 +1,13 @@
-# Example "everything on" config: all four built-in analysts plus the
-# six post-processing custom roles. Use this when you want the longest
-# possible report; it is also the slowest / most expensive to run.
+# Example "everything on" config: all four built-in analysts plus all
+# seven post-processing custom roles (options / macro / valuation /
+# congress_trading / whale_activity / insider_trading / simulation).
+# Use this when you want the longest possible report; it is also the
+# slowest / most expensive to run.
+#
+# This config is what portfolio-style batch runs should start from:
+# `simulation` is enabled by default so each ticker gets bear/base/bull
+# scenarios + Monte Carlo percentiles for 1-week / 1-month / 3-month
+# horizons.
 
 run:
   tickers: ["NVDA"]
@@ -38,6 +45,7 @@ output_language: "English"
 #   - congress_trading — STOCK Act / congressional flow analyst
 #   - whale_activity   — institutional / large-holder / unusual flow
 #   - insider_trading  — Form 4 officer/director transactions
+#   - simulation       — scenario / Monte Carlo price-path analyst
 #
 # Roles that need a paid provider (congress_trading) degrade to a
 # clearly-labelled "Data unavailable" section when no API key is set.
@@ -49,6 +57,7 @@ custom_agents:
     - congress_trading
     - whale_activity
     - insider_trading
+    - simulation
   # Optional per-role provider hint. Today the value is recorded on the
   # output for auditability; future PRs can dispatch on it to swap in a
   # paid client. Recognised provider keys are documented per role:
@@ -62,3 +71,9 @@ custom_agents:
     congress_trading: "stub"
     whale_activity: "yfinance"
     insider_trading: "yfinance"
+  simulation:
+    horizons: ["1_week", "1_month", "3_months"]
+    monte_carlo_paths: 2000
+    volatility_source: "yfinance"
+    include_factor_impacts: true
+    random_seed: 1729

@@ -76,6 +76,9 @@ output_language: "English"
 #                        Default provider is yfinance's mirror of Yahoo
 #                        Finance insider data; set FINNHUB_API_KEY or
 #                        SEC_API_KEY for a future paid client.
+#   - simulation       — scenario / Monte Carlo price-path analyst (yfinance
+#                        6-month history → annualized vol → GBM percentiles
+#                        per horizon, plus a factor-impact breakdown)
 # Leave the list empty to keep behaviour identical to earlier scaffold
 # versions. If a role has no data on a given ticker, it still produces a
 # clearly-labelled "Data unavailable" section — never fabricated trades.
@@ -84,3 +87,18 @@ custom_agents:
   # Optional per-role provider hints, recorded on the run output for
   # auditability. See live_with_custom_agents.yaml for examples.
   providers: {}
+  # Simulation-only knobs. Ignored unless `simulation` is in `enabled`.
+  simulation:
+    # Forecast horizons. Supported: 1_week, 1_month, 3_months.
+    horizons: ["1_week", "1_month", "3_months"]
+    # Monte Carlo path count. 2000 is plenty for stable percentiles.
+    monte_carlo_paths: 2000
+    # "yfinance" → annualized vol from the last ~6 months of closes.
+    # "heuristic" → fixed 30% annualized vol (useful for stress runs
+    # or environments without internet).
+    volatility_source: "yfinance"
+    # Emit the per-factor availability/source breakdown. Disable to
+    # save a bit of LLM context; the structured JSON is unaffected.
+    include_factor_impacts: true
+    # Fixed seed → reproducible bands across runs. Change to taste.
+    random_seed: 1729

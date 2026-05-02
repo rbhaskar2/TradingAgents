@@ -22,7 +22,11 @@ Education / research only — not financial advice.
 
 from __future__ import annotations
 
+import json
+import math
 import os
+import random
+import statistics
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -53,6 +57,7 @@ CUSTOM_ROLE_REGISTRY: dict[str, tuple[str, str]] = {
         "insider_trading_report",
         "Insider (officer/director) transactions report",
     ),
+    "simulation": ("simulation_report", "Simulation / scenario report"),
 }
 
 
@@ -68,6 +73,7 @@ DEFAULT_PROVIDERS: dict[str, str] = {
     "congress_trading": "stub",
     "whale_activity": "yfinance",
     "insider_trading": "yfinance",
+    "simulation": "yfinance",
 }
 
 
@@ -83,20 +89,39 @@ PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Default simulation knobs. Overridable per-run via
+# `custom_agents.simulation.*` in YAML.
+SIMULATION_DEFAULTS: dict[str, Any] = {
+    "horizons": ["1_week", "1_month", "3_months"],
+    "monte_carlo_paths": 2000,
+    # "yfinance" → close-to-close vol from the last ~6 months of history.
+    # "heuristic" → fixed sector-agnostic 30% annualized vol with a caveat.
+    "volatility_source": "yfinance",
+    "include_factor_impacts": True,
+    "random_seed": 1729,
+}
+
+
+# Trading-day counts per supported horizon (US equities, ~252/year).
+_HORIZON_TRADING_DAYS: dict[str, int] = {
+    "1_week": 5,
+    "1_month": 21,
+    "3_months": 63,
+}
+
+
+# Heuristic fallback annualized volatility when yfinance history isn't
+# available. Intentionally chosen on the high side so the resulting
+# bands are wide and clearly conservative — the report flags the
+# fallback so users know not to trust the numbers as precise.
+_HEURISTIC_ANNUAL_VOL = 0.30
+
+
 _EDUCATIONAL_DISCLAIMER = (
     "This is an educational research artifact, not investment advice. "
     "Do not place trades on the basis of this section. Treat any numbers "
     "or qualitative views as illustrative."
 )
-
-
-# TODO(simulation): when the simulation agent (tradingagents-sim-*) is
-# merged into this scaffold, expose `CustomAgentResult` directly to the
-# simulator as a factor input. The fields `role`, `data_available`,
-# `provider`, and a parsed numeric score (TBD) are sufficient for the
-# simulator to weight or drop a factor — no changes to this module
-# should be needed beyond optionally adding a `score: float | None`
-# attribute populated by a downstream parser.
 
 
 @dataclass
@@ -107,6 +132,10 @@ class CustomAgentResult:
     text: str
     data_available: bool
     provider: str = ""
+    # Optional structured payload (used by the simulation role to emit a
+    # JSON sidecar alongside the Markdown narrative). None for roles that
+    # only produce free text.
+    structured: dict[str, Any] | None = None
 
 
 # --- Data gathering helpers -------------------------------------------------
@@ -241,10 +270,6 @@ def _gather_congress_trading_context(ticker: str) -> tuple[str, bool]:
             "We will not fabricate filings.",
             False,
         )
-    # A real client would slot in here: fetch recent Periodic Transaction
-    # Reports for `ticker`, aggregate net buy/sell, list notable filers.
-    # We deliberately DO NOT call the network from the default scaffold;
-    # keep behaviour deterministic and key-free for tests/CI.
     return (
         "A congressional-trading provider env var was detected "
         f"({detected[0]}), but the default scaffold does not ship a "
@@ -255,13 +280,7 @@ def _gather_congress_trading_context(ticker: str) -> tuple[str, bool]:
 
 
 def _gather_whale_activity_context(ticker: str) -> tuple[str, bool]:
-    """Large-holder / institutional / unusual-volume context.
-
-    Uses yfinance's free institutional-holders view as a *minimum*
-    public signal. This is neither real-time nor exhaustive; specialized
-    feeds (Whale Wisdom, Unusual Whales, Bloomberg) cover much more.
-    The prompt is asked to label these limits explicitly.
-    """
+    """Large-holder / institutional / unusual-volume context."""
     yt = _safe_yf_ticker(ticker)
     if yt is None:
         return ("yfinance is not available in this environment.", False)
@@ -304,12 +323,7 @@ def _gather_whale_activity_context(ticker: str) -> tuple[str, bool]:
 
 
 def _gather_insider_trading_context(ticker: str) -> tuple[str, bool]:
-    """Insider (officer/director) Form 4 transaction context.
-
-    Uses yfinance's `insider_transactions` / `insider_purchases` views
-    when available (they wrap a free Yahoo endpoint). This data is
-    sparse and frequently missing; the prompt is asked to flag that.
-    """
+    """Insider (officer/director) Form 4 transaction context."""
     yt = _safe_yf_ticker(ticker)
     if yt is None:
         return ("yfinance is not available in this environment.", False)
@@ -351,6 +365,335 @@ def _gather_insider_trading_context(ticker: str) -> tuple[str, bool]:
             False,
         )
     return ("\n".join(parts), data_ok)
+
+
+# --- Simulation helpers -----------------------------------------------------
+
+
+def _gather_simulation_context(ticker: str) -> tuple[dict[str, Any], bool]:
+    """Pull the numerical inputs the simulation needs from yfinance."""
+    ctx: dict[str, Any] = {
+        "last_price": None,
+        "annual_vol": None,
+        "history_days": 0,
+        "vol_source": "unavailable",
+        "notes": [],
+    }
+    yt = _safe_yf_ticker(ticker)
+    if yt is None:
+        ctx["notes"].append("yfinance is not available in this environment.")
+        return ctx, False
+
+    try:
+        hist = yt.history(period="6mo", interval="1d")
+    except Exception as exc:  # noqa: BLE001
+        ctx["notes"].append(f"yfinance history fetch failed: {exc!r}")
+        return ctx, False
+
+    if hist is None or getattr(hist, "empty", True):
+        ctx["notes"].append("yfinance returned an empty 6-month history.")
+        return ctx, False
+
+    try:
+        closes = [float(x) for x in hist["Close"].tolist() if x and not math.isnan(x)]
+    except Exception as exc:  # noqa: BLE001
+        ctx["notes"].append(f"yfinance Close column unreadable: {exc!r}")
+        return ctx, False
+
+    if len(closes) < 20:
+        ctx["notes"].append(
+            f"only {len(closes)} usable closes returned — not enough history "
+            "for a stable volatility estimate."
+        )
+        return ctx, False
+
+    log_returns = [
+        math.log(closes[i] / closes[i - 1])
+        for i in range(1, len(closes))
+        if closes[i - 1] > 0 and closes[i] > 0
+    ]
+    if len(log_returns) < 10:
+        ctx["notes"].append("Too few valid log returns to estimate volatility.")
+        return ctx, False
+
+    daily_vol = statistics.pstdev(log_returns)
+    annual_vol = daily_vol * math.sqrt(252)
+    ctx["last_price"] = closes[-1]
+    ctx["annual_vol"] = annual_vol
+    ctx["history_days"] = len(closes)
+    ctx["vol_source"] = "yfinance_close_to_close_6mo"
+    return ctx, True
+
+
+def _percentile(sorted_values: list[float], pct: float) -> float:
+    if not sorted_values:
+        return float("nan")
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    rank = (pct / 100.0) * (len(sorted_values) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return sorted_values[lo]
+    frac = rank - lo
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac
+
+
+def _monte_carlo_terminal_prices(
+    *,
+    last_price: float,
+    annual_vol: float,
+    annual_drift: float,
+    trading_days: int,
+    paths: int,
+    rng: random.Random,
+) -> list[float]:
+    if last_price <= 0 or trading_days <= 0 or paths <= 0:
+        return []
+    dt = 1.0 / 252.0
+    sigma = max(annual_vol, 1e-6)
+    mu = annual_drift
+    drift_step = (mu - 0.5 * sigma * sigma) * dt
+    diffusion_step = sigma * math.sqrt(dt)
+    terminals: list[float] = []
+    for _ in range(paths):
+        log_price = math.log(last_price)
+        for _ in range(trading_days):
+            z = rng.gauss(0.0, 1.0)
+            log_price += drift_step + diffusion_step * z
+        terminals.append(math.exp(log_price))
+    terminals.sort()
+    return terminals
+
+
+def _factor_impact_breakdown(
+    base_reports: dict[str, Any],
+    *,
+    macro_ctx_text: str = "",
+    valuation_ctx_text: str = "",
+) -> dict[str, dict[str, Any]]:
+    def _has(key: str) -> bool:
+        v = base_reports.get(key)
+        return isinstance(v, str) and bool(v.strip())
+
+    factors: dict[str, dict[str, Any]] = {
+        "news_items": {
+            "available": _has("news_report"),
+            "source": "news_report",
+            "drift_bps_per_year": 0,
+            "note": (
+                "Drawn from the news analyst report; impact is qualitative — "
+                "no event-study calibration."
+            ),
+        },
+        "macro_economics": {
+            "available": _has("macro_report") or bool(macro_ctx_text),
+            "source": "macro_report / yfinance sector metadata",
+            "drift_bps_per_year": 0,
+            "note": (
+                "Macro themes (rates, FX, sector cycle). No live macro "
+                "feed; views inherited from macro analyst when present."
+            ),
+        },
+        "socio_economic": {
+            "available": _has("sentiment_report"),
+            "source": "sentiment_report (social analyst)",
+            "drift_bps_per_year": 0,
+            "note": (
+                "Sentiment / social signals from the social analyst; "
+                "treat as a coincident, not leading, indicator."
+            ),
+        },
+        "technicals": {
+            "available": _has("market_report"),
+            "source": "market_report",
+            "drift_bps_per_year": 0,
+            "note": "Trend / momentum read from the market analyst.",
+        },
+        "fundamentals": {
+            "available": _has("fundamentals_report"),
+            "source": "fundamentals_report",
+            "drift_bps_per_year": 0,
+            "note": "Earnings, growth, balance-sheet view from fundamentals analyst.",
+        },
+        "sentiment": {
+            "available": _has("sentiment_report"),
+            "source": "sentiment_report",
+            "drift_bps_per_year": 0,
+            "note": "Same upstream artifact as socio_economic, surfaced separately.",
+        },
+        "idiosyncratic_company_risk": {
+            "available": _has("fundamentals_report") or _has("valuation_report"),
+            "source": "fundamentals_report / valuation_report",
+            "drift_bps_per_year": 0,
+            "note": (
+                "Company-specific risk (litigation, key-person, "
+                "single-product). Inferred only from upstream reports."
+            ),
+        },
+    }
+    return factors
+
+
+def _scenario_label(prices: list[float]) -> dict[str, float]:
+    if not prices:
+        return {"bear": float("nan"), "base": float("nan"), "bull": float("nan")}
+    return {
+        "bear": _percentile(prices, 10),
+        "base": _percentile(prices, 50),
+        "bull": _percentile(prices, 90),
+    }
+
+
+def _percentile_bundle(prices: list[float]) -> dict[str, float]:
+    if not prices:
+        return {"p5": float("nan"), "p25": float("nan"), "p50": float("nan"),
+                "p75": float("nan"), "p95": float("nan")}
+    return {
+        "p5": _percentile(prices, 5),
+        "p25": _percentile(prices, 25),
+        "p50": _percentile(prices, 50),
+        "p75": _percentile(prices, 75),
+        "p95": _percentile(prices, 95),
+    }
+
+
+def _round_price(x: float) -> float | None:
+    if x is None or (isinstance(x, float) and (math.isnan(x) or math.isinf(x))):
+        return None
+    return round(float(x), 2)
+
+
+def _round_dict(d: dict[str, float]) -> dict[str, float | None]:
+    return {k: _round_price(v) for k, v in d.items()}
+
+
+def run_simulation(
+    *,
+    ticker: str,
+    trade_date: str,
+    base_reports: dict[str, Any],
+    config: dict[str, Any] | None = None,
+    gather_override: Callable[[str], tuple[dict[str, Any], bool]] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Run the price-path simulation and return ``(structured, data_ok)``."""
+    cfg = {**SIMULATION_DEFAULTS, **(config or {})}
+    horizons = list(cfg.get("horizons") or SIMULATION_DEFAULTS["horizons"])
+    paths = int(cfg.get("monte_carlo_paths") or SIMULATION_DEFAULTS["monte_carlo_paths"])
+    seed = int(cfg.get("random_seed") or SIMULATION_DEFAULTS["random_seed"])
+    include_factors = bool(cfg.get("include_factor_impacts", True))
+    vol_pref = str(cfg.get("volatility_source") or "yfinance").lower()
+
+    if gather_override is not None:
+        ctx, ctx_ok = gather_override(ticker)
+    else:
+        ctx, ctx_ok = _gather_simulation_context(ticker)
+
+    caveats: list[str] = [
+        "This simulation is illustrative research output, not a forecast or trade signal.",
+        "Geometric-Brownian-motion paths assume log-normal returns and constant volatility — real markets violate both.",
+        "No options-implied vol, no live macro feed, no event-driven jumps.",
+    ]
+    method = "monte_carlo_gbm"
+    use_heuristic = (vol_pref == "heuristic") or (not ctx_ok) or (ctx.get("annual_vol") is None)
+
+    last_price = ctx.get("last_price")
+    if last_price is None:
+        method = "unavailable"
+        return (
+            {
+                "method": method,
+                "inputs": ctx,
+                "horizons": {h: {"data_available": False} for h in horizons},
+                "factor_impacts": (
+                    _factor_impact_breakdown(base_reports) if include_factors else {}
+                ),
+                "caveats": caveats
+                + [
+                    "No last price was available — both Monte Carlo and "
+                    "heuristic bands were skipped."
+                ],
+                "config": {
+                    "horizons": horizons,
+                    "monte_carlo_paths": paths,
+                    "volatility_source": vol_pref,
+                    "include_factor_impacts": include_factors,
+                    "random_seed": seed,
+                },
+            },
+            False,
+        )
+
+    if use_heuristic:
+        annual_vol = _HEURISTIC_ANNUAL_VOL
+        method = "heuristic_band"
+        caveats.append(
+            "Volatility input fell back to a fixed heuristic "
+            f"({_HEURISTIC_ANNUAL_VOL:.0%} annualized) because yfinance "
+            "history was unavailable or `volatility_source: heuristic` was set."
+        )
+    else:
+        annual_vol = float(ctx["annual_vol"])
+
+    rng = random.Random(seed)
+    annual_drift = 0.0
+
+    horizon_block: dict[str, Any] = {}
+    for h in horizons:
+        days = _HORIZON_TRADING_DAYS.get(h)
+        if days is None:
+            horizon_block[h] = {
+                "data_available": False,
+                "note": f"Unknown horizon {h!r}; supported: {list(_HORIZON_TRADING_DAYS)}.",
+            }
+            continue
+        terminals = _monte_carlo_terminal_prices(
+            last_price=float(last_price),
+            annual_vol=annual_vol,
+            annual_drift=annual_drift,
+            trading_days=days,
+            paths=paths,
+            rng=rng,
+        )
+        if not terminals:
+            horizon_block[h] = {"data_available": False, "trading_days": days}
+            continue
+        horizon_block[h] = {
+            "data_available": True,
+            "trading_days": days,
+            "scenarios": _round_dict(_scenario_label(terminals)),
+            "percentiles": _round_dict(_percentile_bundle(terminals)),
+        }
+
+    structured: dict[str, Any] = {
+        "method": method,
+        "inputs": {
+            "last_price": _round_price(last_price),
+            "annual_vol": (
+                round(annual_vol, 4) if annual_vol is not None else None
+            ),
+            "vol_source": ctx.get("vol_source")
+            if not use_heuristic
+            else "heuristic_constant_30pct",
+            "history_days": ctx.get("history_days"),
+            "annual_drift": annual_drift,
+            "trade_date": trade_date,
+            "ticker": ticker,
+        },
+        "horizons": horizon_block,
+        "factor_impacts": (
+            _factor_impact_breakdown(base_reports) if include_factors else {}
+        ),
+        "caveats": caveats,
+        "config": {
+            "horizons": horizons,
+            "monte_carlo_paths": paths,
+            "volatility_source": vol_pref,
+            "include_factor_impacts": include_factors,
+            "random_seed": seed,
+        },
+    }
+    return structured, (method == "monte_carlo_gbm")
 
 
 # --- Prompt builders --------------------------------------------------------
@@ -565,16 +908,75 @@ def _insider_trading_user_prompt(
     )
 
 
+def _simulation_user_prompt(
+    ticker: str,
+    trade_date: str,
+    structured: dict[str, Any],
+    data_ok: bool,
+    base_reports: dict[str, Any],
+) -> str:
+    """Prompt the LLM to write a narrative around the structured numbers."""
+    structured_json = json.dumps(structured, indent=2, default=str)
+    excerpts: list[str] = []
+    for key in (
+        "market_report",
+        "sentiment_report",
+        "news_report",
+        "fundamentals_report",
+        "macro_report",
+        "valuation_report",
+    ):
+        v = base_reports.get(key)
+        if isinstance(v, str) and v.strip():
+            excerpts.append(f"### {key} (excerpt)\n{v[:1200]}")
+    excerpt_block = "\n\n".join(excerpts) if excerpts else "(no upstream reports were provided)"
+
+    base = (
+        f"Ticker: {ticker}\nAs-of date: {trade_date}\n\n"
+        "Numerical simulation output (already computed — DO NOT change "
+        "the numbers, only describe them):\n```json\n"
+        f"{structured_json}\n```\n\n"
+        "Upstream report excerpts you may reference:\n"
+        f"{excerpt_block}\n\n"
+    )
+    if not data_ok:
+        return base + (
+            "The simulation ran in DEGRADED mode (heuristic volatility "
+            "or missing inputs). Write a short report that:\n"
+            "1. Opens with a 'Simulation degraded' note and lists the "
+            "specific data gaps from the `caveats` array.\n"
+            "2. Re-states the bear / base / bull and percentile bands "
+            "*verbatim* from the JSON for each horizon present.\n"
+            "3. Walks through which factors (news / macro / socio-economic / "
+            "technicals / fundamentals / sentiment / idiosyncratic) "
+            "the simulation could and could NOT incorporate, citing the "
+            "`factor_impacts` block.\n"
+            "4. Avoids any directional recommendation. End with a clear "
+            "educational caveat."
+        )
+    return base + (
+        "Write a scenario-research report (NOT a forecast and NOT a "
+        "trade recommendation). It must:\n"
+        "1. Restate the per-horizon bear / base / bull prices and the "
+        "p5 / p25 / p50 / p75 / p95 percentiles verbatim from the JSON, "
+        "horizon by horizon. Do not change any numbers.\n"
+        "2. Translate each band into a plain-English range with explicit "
+        "uncertainty language ('a roughly 50% range', 'a 90% range', etc.).\n"
+        "3. For each factor in `factor_impacts`, write one sentence on "
+        "what the simulation could draw from the upstream reports. Be "
+        "honest when a factor was UNAVAILABLE.\n"
+        "4. Note the modeling caveats from the `caveats` array (GBM "
+        "assumptions, no jumps, no implied vol).\n"
+        "5. Avoid any direct buy/sell/hold recommendation; this is "
+        "research, not a trade signal. End with the educational caveat."
+    )
+
+
 # --- Runner -----------------------------------------------------------------
 
 
 def _invoke_llm(llm: Any, system: str, user: str) -> str:
-    """Invoke a langchain-style chat model and return a plain string.
-
-    We accept anything with `.invoke([...])` returning a message-like
-    object whose `.content` is a string. Errors are caught and turned
-    into a stub paragraph so a flaky LLM call does not kill the run.
-    """
+    """Invoke a langchain-style chat model and return a plain string."""
     try:
         msg = llm.invoke(
             [
@@ -586,7 +988,6 @@ def _invoke_llm(llm: Any, system: str, user: str) -> str:
         return f"_(LLM call failed: {exc!r}. No report generated.)_"
     content = getattr(msg, "content", msg)
     if isinstance(content, list):
-        # Some clients return typed-block lists — normalize defensively.
         content = "\n".join(
             part.get("text", "") if isinstance(part, dict) else str(part)
             for part in content
@@ -612,6 +1013,15 @@ def _gather_for(role: str, ticker: str) -> tuple[str, bool]:
         return _gather_whale_activity_context(ticker)
     if role == "insider_trading":
         return _gather_insider_trading_context(ticker)
+    if role == "simulation":
+        ctx, ok = _gather_simulation_context(ticker)
+        text = (
+            f"last_price={ctx.get('last_price')}, "
+            f"annual_vol={ctx.get('annual_vol')}, "
+            f"history_days={ctx.get('history_days')}, "
+            f"vol_source={ctx.get('vol_source')}"
+        )
+        return (text, ok)
     return ("Unknown role.", False)
 
 
@@ -669,14 +1079,7 @@ def _build_prompt(
 
 
 def resolve_provider(role: str, providers_cfg: dict[str, Any] | None) -> str:
-    """Return the provider name configured for `role`.
-
-    Falls back to `DEFAULT_PROVIDERS[role]` if the user did not configure
-    one. Unknown roles get an empty string. The provider name is purely
-    informational right now: the gather functions are dispatched by
-    role, not by provider. The field exists so future PRs can plug in
-    real paid clients without breaking the config schema.
-    """
+    """Return the provider name configured for `role`."""
     if providers_cfg and role in providers_cfg:
         val = providers_cfg.get(role)
         if isinstance(val, str) and val.strip():
@@ -697,22 +1100,50 @@ def run_custom_agents(
     *,
     gather_override: Callable[[str, str], tuple[str, bool]] | None = None,
     providers_cfg: dict[str, Any] | None = None,
+    simulation_config: dict[str, Any] | None = None,
+    simulation_gather_override: Callable[[str], tuple[dict[str, Any], bool]] | None = None,
 ) -> list[CustomAgentResult]:
-    """Run each enabled custom role and return their reports.
-
-    Unknown roles are skipped (with a stderr-style printed warning by the
-    caller, not here, to keep this module side-effect free). The
-    `gather_override` hook is for tests to inject deterministic context
-    without touching yfinance or the network. `providers_cfg` lets the
-    config name a provider per role; today it is recorded on the result
-    and surfaced in the JSON so users can audit which source was used.
-    """
+    """Run each enabled custom role and return their reports."""
     results: list[CustomAgentResult] = []
     for role in enabled_roles:
         if role not in CUSTOM_ROLE_REGISTRY:
             continue
         report_key, title = CUSTOM_ROLE_REGISTRY[role]
         provider = resolve_provider(role, providers_cfg)
+
+        if role == "simulation":
+            structured, data_ok = run_simulation(
+                ticker=ticker,
+                trade_date=trade_date,
+                base_reports=base_reports,
+                config=simulation_config,
+                gather_override=simulation_gather_override,
+            )
+            system = _shared_system_prompt("scenario simulation analyst")
+            user = _simulation_user_prompt(
+                ticker, trade_date, structured, data_ok, base_reports
+            )
+            text = _invoke_llm(llm, system, user)
+            if not data_ok and "degraded" not in text.lower() and "data unavailable" not in text.lower():
+                text = (
+                    "> **Simulation degraded** — the volatility input fell "
+                    "back to a heuristic or upstream price data was missing; "
+                    "the bands below are conservative placeholders, not "
+                    "calibrated estimates.\n\n" + text
+                )
+            results.append(
+                CustomAgentResult(
+                    role=role,
+                    report_key=report_key,
+                    title=title,
+                    text=text,
+                    data_available=data_ok,
+                    provider=provider,
+                    structured=structured,
+                )
+            )
+            continue
+
         if gather_override is not None:
             context, data_ok = gather_override(role, ticker)
         else:
