@@ -1,0 +1,34 @@
+# Example "everything on" config: all four built-in analysts plus the
+# three post-processing custom roles. Use this when you want the longest
+# possible report; it is also the slowest / most expensive to run.
+
+run:
+  tickers: ["NVDA"]
+  trade_date: "2026-05-01"
+  selected_analysts: ["market", "social", "news", "fundamentals"]
+  debug: true
+  output_dir: "scaffold/runs"
+
+llm:
+  provider: "ollama"
+  deep_think_model: "qwen2.5:14b"
+  quick_think_model: "qwen2.5:14b"
+  backend_url: "http://127.0.0.1:11434/v1"
+
+debate:
+  max_debate_rounds: 1
+  max_risk_discuss_rounds: 1
+
+data_vendors:
+  core_stock_apis: "yfinance"
+  technical_indicators: "yfinance"
+  fundamental_data: "yfinance"
+  news_data: "yfinance"
+
+checkpoint_enabled: false
+output_language: "English"
+
+# Post-processing roles run after the graph completes. Drop any of these
+# to skip its section; an empty list disables custom roles entirely.
+custom_agents:
+  enabled: ["options", "macro", "valuation"]
