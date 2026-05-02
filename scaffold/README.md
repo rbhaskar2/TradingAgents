@@ -276,6 +276,104 @@ Behaviour:
   `AlpacaOrderPlacementDisabled` if any order-submission code path is
   reached, by design.
 
+## Automated portfolio batch (`portfolio_to_docx.py`)
+
+`scaffold/portfolio_to_docx.py` automates two things at once:
+
+1. **Picking which tickers to analyze** from a Fidelity-style positions
+   CSV — skipping cash sweeps (`FCASH`, `SPAXX`, ...), CUSIP-like plan
+   IDs, and applying any `--min-value` / `--top-n` / `--include` /
+   `--exclude` filters you pass.
+2. **Combining the resulting Markdown reports into a single Word
+   `.docx`** via `pandoc`.
+
+It calls `scaffold/run.py` once per ticker (one config file per
+ticker). A failed ticker is logged but never aborts the batch.
+
+### Install pandoc on macOS
+
+```bash
+brew install pandoc
+pandoc --version    # confirm 2.x or newer
+```
+
+If pandoc is unavailable, the script writes a clear error and (when it
+got far enough to assemble reports) drops a combined Markdown file
+next to the would-be `.docx` so you can convert it later.
+
+### One-shot run (the Mac default)
+
+```bash
+# From the repo root, with .env populated for your LLM provider:
+python scaffold/portfolio_to_docx.py \
+  --csv ~/Downloads/Portfolio_Positions.csv \
+  --base-config scaffold/configs/default.yaml \
+  --trade-date 2026-05-01 \
+  --min-value 1000 \
+  --top-n 15 \
+  --output-dir scaffold/runs \
+  --output-docx scaffold/runs/portfolio.docx
+```
+
+What you get under `scaffold/runs/`:
+
+- `portfolio_plan_<UTC>.txt` and `portfolio_plan_<UTC>.csv` — the
+  include/exclude decision list with reasons (cash placeholder, CUSIP,
+  below `--min-value`, etc.). Inspect this *before* you spend LLM
+  tokens on a long batch.
+- `configs/<TICKER>_<UTC>.yaml` — per-ticker generated config.
+- `<TICKER>_<DATE>_<UTC>.json` and `.md` — the standard scaffold output
+  for each successful ticker.
+- `portfolio_<UTC>.docx` (or whatever you passed to `--output-docx`) —
+  the combined Word document.
+
+### Useful options
+
+| Flag | What it does |
+|------|--------------|
+| `--csv PATH` | Positions CSV (Fidelity-style header row required). |
+| `--base-config PATH` (alias `--config-template`) | Template YAML; per-ticker configs are rendered with `run.tickers` overridden. |
+| `--trade-date YYYY-MM-DD` | Override the trade date for this batch. |
+| `--min-value FLOAT` | Drop positions with `Current Value` below this. |
+| `--min-pct FLOAT` | Drop positions with `Percent of Account` below this. |
+| `--top-n INT` | After other filters, keep only the top-N by current value. |
+| `--include AAA,BBB` | Restrict to these tickers (case-insensitive). |
+| `--exclude AAA,BBB` | Skip these tickers. |
+| `--output-dir DIR` | Where to write reports + docx. Default `scaffold/runs`. |
+| `--output-docx PATH` | Explicit docx path. Default `<output-dir>/portfolio_<UTC>.docx`. |
+| `--dry-run` | Generate the plan + per-ticker configs and call `run.py --dry-run`; no LLM, no docx. |
+| `--skip-run` | Skip running `run.py`; only assemble the docx from reports already in `--output-dir`. Useful after a long batch where you only want to refresh the docx. |
+| `--no-docx` | Skip the docx step entirely (e.g. CI with no pandoc). |
+
+### Smoke-test the pipeline (no LLM, no network)
+
+```bash
+# Dry run from a sample CSV — exercises CSV parsing, plan generation,
+# per-ticker config rendering, and a `--dry-run` invocation of run.py.
+python scaffold/portfolio_to_docx.py \
+  --csv tests/fixtures/sample_positions.csv \
+  --dry-run
+```
+
+### Refreshing only the docx
+
+If a long batch already wrote `*.md` reports under `scaffold/runs/`,
+rebuild just the Word document from them:
+
+```bash
+python scaffold/portfolio_to_docx.py \
+  --skip-run \
+  --include AAPL,NVDA,MSFT \
+  --output-dir scaffold/runs \
+  --output-docx scaffold/runs/portfolio.docx
+```
+
+> **Safety.** This script is read-only end-to-end. It calls
+> `scaffold/run.py`, which calls the upstream `tradingagents` library,
+> which never places orders. The Alpaca integration shipped with this
+> scaffold is read-only by construction. Treat the resulting `.docx`
+> as a research artifact, not a recommendation.
+
 ## Caveats
 
 - A real run calls the LLM provider many times (analysts + debate +
