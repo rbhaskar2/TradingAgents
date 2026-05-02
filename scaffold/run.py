@@ -184,6 +184,23 @@ def _check_provider_key(provider: str) -> None:
         sys.exit(2)
 
 
+def _display_path(path: Path) -> str:
+    """Return a path string suitable for log output.
+
+    Prefers ``relative_to(REPO_ROOT)`` so logs stay short for the common
+    case where ``output_dir`` lives inside the checkout. Falls back to
+    the absolute path when the output directory has been pointed
+    elsewhere (e.g. ``/tmp/tradingagents_portfolio_runs`` on macOS, an
+    external drive, a CI artifact dir) — earlier versions crashed with
+    ``ValueError: ... is not in the subpath of ...`` on the first
+    ticker that landed there, tanking the rest of the batch.
+    """
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
+
+
 def _summarize_decision(decision: Any) -> dict[str, Any]:
     """The library returns either a string verdict or a structured object;
     normalize it so the JSON summary is stable across versions."""
@@ -524,7 +541,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 payload["alpaca"]["error"] = alpaca_block["error"]
         with open(out_json, "w") as f:
             json.dump(payload, f, indent=2, default=str)
-        print(f"[scaffold] wrote {out_json.relative_to(REPO_ROOT)}")
+        print(f"[scaffold] wrote {_display_path(out_json)}")
 
         # Emit a human-readable Markdown report when we have any text.
         if reports:
@@ -538,7 +555,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
             )
             with open(out_md, "w") as f:
                 f.write(md)
-            print(f"[scaffold] wrote {out_md.relative_to(REPO_ROOT)}")
+            print(f"[scaffold] wrote {_display_path(out_md)}")
         else:
             print(
                 "[scaffold] no rich reports found in final_state; "
