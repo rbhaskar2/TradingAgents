@@ -62,6 +62,9 @@ class RunSpec:
     # Optional per-role provider mapping (e.g. {"insider_trading": "finnhub"}).
     # Recorded on the run output so users can audit which source was used.
     custom_agents_providers: dict[str, Any]
+    # Simulation-only knobs (horizons, MC path count, vol source, ...).
+    # Empty dict → fall back to SIMULATION_DEFAULTS in custom_agents.py.
+    simulation_config: dict[str, Any]
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -124,6 +127,14 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         )
         custom_providers = {}
 
+    sim_block = custom_block.get("simulation") or {}
+    if not isinstance(sim_block, dict):
+        sys.stderr.write(
+            f"[scaffold] custom_agents.simulation must be a mapping; "
+            f"got {type(sim_block).__name__}. Ignoring.\n"
+        )
+        sim_block = {}
+
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
         trade_date=str(run.get("trade_date", "2024-05-10")),
@@ -134,6 +145,7 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         output_dir=output_dir,
         custom_agents=custom_enabled,
         custom_agents_providers=custom_providers,
+        simulation_config=dict(sim_block),
     )
     return cfg, spec
 
@@ -361,6 +373,68 @@ def _maybe_alpaca_snapshot(cfg: dict[str, Any]) -> dict[str, Any] | None:
     return block
 
 
+def _render_simulation_table(sim: dict[str, Any]) -> list[str]:
+    """Format the simulation's structured payload as a Markdown table.
+
+    Returns a list of lines (no trailing blank); the caller decides how
+    to splice them in. Returns an empty list if the structured payload
+    has no usable horizon data so the section stays clean.
+    """
+    horizons = sim.get("horizons") or {}
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for name, block in horizons.items():
+        if isinstance(block, dict) and block.get("data_available"):
+            rows.append((name, block))
+    if not rows:
+        return []
+    out: list[str] = []
+    inputs = sim.get("inputs") or {}
+    last_price = inputs.get("last_price")
+    annual_vol = inputs.get("annual_vol")
+    vol_source = inputs.get("vol_source")
+    method = sim.get("method", "?")
+    out.append(
+        f"_Method:_ `{method}` · _Last price:_ `{last_price}` · "
+        f"_Annual vol:_ `{annual_vol}` · _Vol source:_ `{vol_source}`"
+    )
+    out.append("")
+    out.append(
+        "| Horizon | Days | Bear (p10) | Base (p50) | Bull (p90) | "
+        "p5 | p25 | p50 | p75 | p95 |"
+    )
+    out.append(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    )
+    for name, block in rows:
+        sc = block.get("scenarios", {}) or {}
+        pc = block.get("percentiles", {}) or {}
+        days = block.get("trading_days", "?")
+        out.append(
+            f"| `{name}` | {days} | {sc.get('bear')} | {sc.get('base')} | "
+            f"{sc.get('bull')} | {pc.get('p5')} | {pc.get('p25')} | "
+            f"{pc.get('p50')} | {pc.get('p75')} | {pc.get('p95')} |"
+        )
+    caveats = sim.get("caveats") or []
+    if caveats:
+        out.append("")
+        out.append("**Caveats:**")
+        for c in caveats:
+            out.append(f"- {c}")
+    factors = sim.get("factor_impacts") or {}
+    if factors:
+        out.append("")
+        out.append("**Factor inputs available to the simulation:**")
+        for fname, fblock in factors.items():
+            if not isinstance(fblock, dict):
+                continue
+            avail = "✓" if fblock.get("available") else "✗"
+            out.append(
+                f"- {avail} `{fname}` — {fblock.get('source', 'n/a')}: "
+                f"{fblock.get('note', '')}"
+            )
+    return out
+
+
 def _render_markdown(
     ticker: str,
     trade_date: str,
@@ -424,6 +498,14 @@ def _render_markdown(
             lines.append("")
             lines.append(reports[key].strip())
             lines.append("")
+            # Right after the simulation narrative, also emit the
+            # structured per-horizon table when we have one. Keeps the
+            # numbers easy to scan even if the LLM prose drifts.
+            if key == "simulation_report":
+                sim_data = reports.get("simulation_data")
+                if isinstance(sim_data, dict):
+                    lines.extend(_render_simulation_table(sim_data))
+                    lines.append("")
 
     debates = [
         ("investment_debate_state", "Bull/Bear debate"),
@@ -466,6 +548,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 "selected_analysts": spec.selected_analysts,
                 "custom_agents": spec.custom_agents,
                 "custom_agents_providers": spec.custom_agents_providers,
+                "simulation_config": spec.simulation_config,
                 "data_vendors": cfg["data_vendors"],
             },
             indent=2,
@@ -514,9 +597,15 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     llm=custom_llm,
                     base_reports=reports,
                     providers_cfg=spec.custom_agents_providers,
+                    simulation_config=spec.simulation_config,
                 )
                 for res in custom_results:
                     reports[res.report_key] = res.text
+                    # Surface the simulation's structured payload as a
+                    # sidecar so downstream tools can consume the
+                    # numbers without re-parsing the Markdown.
+                    if res.role == "simulation" and res.structured is not None:
+                        reports["simulation_data"] = res.structured
             except Exception as exc:  # noqa: BLE001
                 # Never let a custom-agent failure tank the primary run.
                 print(
@@ -544,6 +633,13 @@ def run(config_path: Path, dry_run: bool = False) -> int:
             "reports": reports,
             "final_state": _to_jsonable(final_state),
         }
+        # Pull the simulation's structured payload up to a top-level
+        # `simulation` key for easy downstream consumption (jq, dashboards).
+        sim_result = next(
+            (r for r in custom_results if r.role == "simulation"), None
+        )
+        if sim_result is not None and sim_result.structured is not None:
+            payload["simulation"] = sim_result.structured
         if alpaca_block:
             payload["alpaca"] = alpaca_block.get("manifest", {})
             if "account_snapshot" in alpaca_block:
