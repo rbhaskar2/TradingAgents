@@ -1,0 +1,568 @@
+"""Runnable scaffold around the TradingAgents library.
+
+This is a thin wrapper that:
+  1. Loads a YAML config (see scaffold/configs/default.yaml).
+  2. Merges it onto the library's DEFAULT_CONFIG.
+  3. Instantiates TradingAgentsGraph.
+  4. Runs `.propagate(ticker, trade_date)` for each requested ticker.
+  5. Persists a JSON summary per run under scaffold/runs/.
+
+It is intentionally a *wrapper*: all agent logic lives in the upstream
+`tradingagents` package. The scaffold only handles config loading and IO.
+
+Education / research only — not financial advice.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+
+from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.dataflows.alpaca import (
+    AlpacaAuthError,
+    AlpacaClient,
+    AlpacaConfigError,
+    alpaca_data_source_manifest,
+    format_account_snapshot,
+    load_alpaca_settings,
+)
+from tradingagents.graph.trading_graph import TradingAgentsGraph
+
+# Local module — post-processing custom roles (options/macro/valuation).
+# Imported by relative path so `python scaffold/run.py` works from any cwd.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from custom_agents import (  # noqa: E402  (import-after-sys.path tweak)
+    CUSTOM_ROLE_REGISTRY,
+    run_custom_agents,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class RunSpec:
+    tickers: list[str]
+    trade_date: str
+    selected_analysts: list[str]
+    debug: bool
+    output_dir: Path
+    # Post-processing roles run after the LangGraph completes. Empty list
+    # means "stay on the four built-in analysts only" — backward-compatible.
+    custom_agents: list[str]
+
+
+def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
+    """Merge YAML overrides onto the library's DEFAULT_CONFIG.
+
+    The YAML is grouped (run/llm/debate/...) for human readability; the
+    library expects a flat dict, so we flatten while merging.
+    """
+    cfg = DEFAULT_CONFIG.copy()
+
+    llm = yaml_cfg.get("llm", {})
+    if "provider" in llm:
+        cfg["llm_provider"] = llm["provider"]
+    if "deep_think_model" in llm:
+        cfg["deep_think_llm"] = llm["deep_think_model"]
+    if "quick_think_model" in llm:
+        cfg["quick_think_llm"] = llm["quick_think_model"]
+    for key in ("openai_reasoning_effort", "anthropic_effort", "google_thinking_level"):
+        if key in llm:
+            cfg[key] = llm[key]
+    if "backend_url" in llm:
+        cfg["backend_url"] = llm["backend_url"]
+
+    debate = yaml_cfg.get("debate", {})
+    if "max_debate_rounds" in debate:
+        cfg["max_debate_rounds"] = debate["max_debate_rounds"]
+    if "max_risk_discuss_rounds" in debate:
+        cfg["max_risk_discuss_rounds"] = debate["max_risk_discuss_rounds"]
+
+    if "data_vendors" in yaml_cfg:
+        cfg["data_vendors"] = {**cfg.get("data_vendors", {}), **yaml_cfg["data_vendors"]}
+    if "checkpoint_enabled" in yaml_cfg:
+        cfg["checkpoint_enabled"] = yaml_cfg["checkpoint_enabled"]
+    if "output_language" in yaml_cfg:
+        cfg["output_language"] = yaml_cfg["output_language"]
+    if "alpaca" in yaml_cfg:
+        cfg["alpaca"] = {**cfg.get("alpaca", {}), **(yaml_cfg["alpaca"] or {})}
+
+    run = yaml_cfg.get("run", {})
+    output_dir = Path(run.get("output_dir", "scaffold/runs"))
+    if not output_dir.is_absolute():
+        output_dir = REPO_ROOT / output_dir
+    custom_block = yaml_cfg.get("custom_agents", {}) or {}
+    custom_enabled_raw = custom_block.get("enabled", []) or []
+    # Filter to known roles; warn (don't fail) on unknowns so a typo
+    # doesn't kill an otherwise-valid run.
+    custom_enabled: list[str] = []
+    for role in custom_enabled_raw:
+        if role in CUSTOM_ROLE_REGISTRY:
+            custom_enabled.append(role)
+        else:
+            sys.stderr.write(
+                f"[scaffold] unknown custom_agents.enabled entry: {role!r} — "
+                f"known roles: {sorted(CUSTOM_ROLE_REGISTRY)}\n"
+            )
+
+    spec = RunSpec(
+        tickers=list(run.get("tickers", ["NVDA"])),
+        trade_date=str(run.get("trade_date", "2024-05-10")),
+        selected_analysts=list(
+            run.get("selected_analysts", ["market", "social", "news", "fundamentals"])
+        ),
+        debug=bool(run.get("debug", True)),
+        output_dir=output_dir,
+        custom_agents=custom_enabled,
+    )
+    return cfg, spec
+
+
+def _build_custom_llm(cfg: dict[str, Any]) -> Any:
+    """Build a langchain-style chat client for post-processing roles.
+
+    Mirrors what `TradingAgentsGraph.__init__` does for the quick-think
+    model, so custom roles use the same provider/model/keys the user
+    already configured. Cheaper of the two configured models is used —
+    these reports are short and don't need deep-think depth.
+    """
+    from tradingagents.llm_clients import create_llm_client  # lazy: avoid
+
+    # Mirror the per-provider thinking/reasoning kwargs the upstream
+    # graph applies, so behaviour is consistent between graph and
+    # post-processing roles.
+    kwargs: dict[str, Any] = {}
+    provider = cfg.get("llm_provider", "").lower()
+    if provider == "google" and cfg.get("google_thinking_level"):
+        kwargs["thinking_level"] = cfg["google_thinking_level"]
+    elif provider == "openai" and cfg.get("openai_reasoning_effort"):
+        kwargs["reasoning_effort"] = cfg["openai_reasoning_effort"]
+    elif provider == "anthropic" and cfg.get("anthropic_effort"):
+        kwargs["effort"] = cfg["anthropic_effort"]
+
+    client = create_llm_client(
+        provider=cfg["llm_provider"],
+        model=cfg.get("quick_think_llm") or cfg["deep_think_llm"],
+        base_url=cfg.get("backend_url"),
+        **kwargs,
+    )
+    return client.get_llm()
+
+
+def _check_provider_key(provider: str) -> None:
+    """Fail fast with a clear message if the chosen provider has no API key.
+
+    Ollama is the one exception — it talks to a local server, no key needed.
+    """
+    key_for_provider = {
+        "openai": "OPENAI_API_KEY",
+        "google": "GOOGLE_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "xai": "XAI_API_KEY",
+        "deepseek": "DEEPSEEK_API_KEY",
+        "dashscope": "DASHSCOPE_API_KEY",
+        "zhipu": "ZHIPU_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "azure": "AZURE_OPENAI_API_KEY",
+    }
+    env_var = key_for_provider.get(provider)
+    if env_var and not os.environ.get(env_var):
+        sys.stderr.write(
+            f"[scaffold] {env_var} is not set. Either export it, add it to "
+            f".env, or change `llm.provider` in your config.\n"
+        )
+        sys.exit(2)
+
+
+def _summarize_decision(decision: Any) -> dict[str, Any]:
+    """The library returns either a string verdict or a structured object;
+    normalize it so the JSON summary is stable across versions."""
+    if isinstance(decision, str):
+        return {"format": "text", "decision": decision}
+    if hasattr(decision, "model_dump"):
+        return {"format": "pydantic", "decision": decision.model_dump()}
+    if hasattr(decision, "__dict__"):
+        return {"format": "object", "decision": vars(decision)}
+    return {"format": "raw", "decision": repr(decision)}
+
+
+def _to_jsonable(obj: Any, _depth: int = 0) -> Any:
+    """Best-effort conversion of arbitrary objects into JSON-friendly types.
+
+    Handles LangChain message objects, pydantic models, dataclasses, and
+    deeply nested dict/list structures. Falls back to repr() so the dump
+    never blows up on a stray non-serializable value.
+    """
+    if _depth > 12:
+        return repr(obj)
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if hasattr(obj, "model_dump"):
+        try:
+            return _to_jsonable(obj.model_dump(), _depth + 1)
+        except Exception:
+            pass
+    if hasattr(obj, "to_dict"):
+        try:
+            return _to_jsonable(obj.to_dict(), _depth + 1)
+        except Exception:
+            pass
+    # LangChain BaseMessage instances expose .content and .type
+    if hasattr(obj, "content") and hasattr(obj, "type"):
+        try:
+            return {
+                "type": getattr(obj, "type", None),
+                "name": getattr(obj, "name", None),
+                "content": _to_jsonable(getattr(obj, "content", None), _depth + 1),
+            }
+        except Exception:
+            pass
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_jsonable(v, _depth + 1) for v in obj]
+    if hasattr(obj, "__dict__"):
+        try:
+            d = vars(obj)
+            if d:
+                return _to_jsonable(d, _depth + 1)
+        except Exception:
+            pass
+    return repr(obj)
+
+
+# Keys in the LangGraph final_state that hold human-readable agent reports.
+_REPORT_KEYS = (
+    "market_report",
+    "sentiment_report",
+    "news_report",
+    "fundamentals_report",
+    "investment_plan",
+    "trader_investment_plan",
+    "final_trade_decision",
+)
+
+
+def _extract_reports(final_state: Any) -> dict[str, Any]:
+    """Pull the rich text reports + debate states out of final_state.
+
+    Returns an empty dict if final_state isn't a mapping (defensive — some
+    graph variants may return a different shape).
+    """
+    if not isinstance(final_state, dict):
+        return {}
+
+    reports: dict[str, Any] = {}
+    for key in _REPORT_KEYS:
+        if key in final_state and final_state[key]:
+            reports[key] = final_state[key]
+
+    for debate_key in ("investment_debate_state", "risk_debate_state"):
+        if debate_key in final_state and final_state[debate_key]:
+            reports[debate_key] = _to_jsonable(final_state[debate_key])
+
+    if "messages" in final_state:
+        reports["messages"] = _to_jsonable(final_state["messages"])
+
+    return reports
+
+
+def _maybe_alpaca_snapshot(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """Pull an Alpaca account snapshot if config asks for one.
+
+    Returns None if Alpaca is disabled or the account-snapshot toggle is
+    off. Otherwise returns a dict with at least a ``manifest`` and
+    optionally ``snapshot_md`` / ``account_snapshot`` / ``positions`` /
+    ``error``. Errors never abort the run — they are surfaced in the
+    output instead, which matches the rest of the scaffold's
+    "be loud, never crash" approach.
+    """
+    try:
+        settings = load_alpaca_settings(cfg)
+    except AlpacaConfigError as exc:
+        print(f"[scaffold] alpaca config error: {exc}", file=sys.stderr)
+        return None
+    if not settings.enabled:
+        return None
+    used_for: list[str] = []
+    if settings.use_for_market_data:
+        used_for.append("market_data")
+    if settings.use_for_account_snapshot:
+        used_for.append("account_snapshot")
+    manifest = alpaca_data_source_manifest(settings, used_for=used_for)
+    block: dict[str, Any] = {"manifest": manifest}
+
+    if not settings.use_for_account_snapshot:
+        return block
+
+    if not settings.has_credentials:
+        block["error"] = (
+            "Alpaca credentials missing. Set ALPACA_API_KEY / "
+            "ALPACA_SECRET_KEY (or APCA_API_KEY_ID / APCA_API_SECRET_KEY)."
+        )
+        print(f"[scaffold] {block['error']}", file=sys.stderr)
+        return block
+
+    try:
+        client = AlpacaClient(settings)
+        summary = client.verify_connection()
+        positions = client.get_positions()
+    except AlpacaAuthError as exc:
+        block["error"] = str(exc)
+        print(f"[scaffold] alpaca auth failed: {exc}", file=sys.stderr)
+        return block
+    except Exception as exc:  # noqa: BLE001 — never let snapshot failure tank the run
+        block["error"] = repr(exc)
+        print(
+            f"[scaffold] alpaca snapshot failed: {exc!r}", file=sys.stderr
+        )
+        return block
+
+    block["account_snapshot"] = summary
+    block["positions"] = positions
+    block["snapshot_md"] = format_account_snapshot(summary, positions)
+    return block
+
+
+def _render_markdown(
+    ticker: str,
+    trade_date: str,
+    cfg: dict[str, Any],
+    selected_analysts: list[str],
+    reports: dict[str, Any],
+    decision_summary: dict[str, Any],
+) -> str:
+    """Render a Markdown report from the extracted final_state contents."""
+    lines: list[str] = []
+    lines.append(f"# TradingAgents report — {ticker} @ {trade_date}")
+    lines.append("")
+    lines.append(
+        "> Education / research only. Not financial advice. Do not trade on this."
+    )
+    lines.append("")
+    lines.append("## Run metadata")
+    lines.append("")
+    lines.append(f"- Provider: `{cfg.get('llm_provider')}`")
+    lines.append(f"- Deep think model: `{cfg.get('deep_think_llm')}`")
+    lines.append(f"- Quick think model: `{cfg.get('quick_think_llm')}`")
+    lines.append(f"- Analysts: {', '.join(selected_analysts) or '(none)'}")
+    custom_titles = [
+        title
+        for _role, (rk, title) in CUSTOM_ROLE_REGISTRY.items()
+        if rk in reports and isinstance(reports[rk], str) and reports[rk].strip()
+    ]
+    if custom_titles:
+        lines.append(f"- Custom roles: {', '.join(custom_titles)}")
+    lines.append("")
+    lines.append("## Decision (processed signal)")
+    lines.append("")
+    decision_value = decision_summary.get("decision")
+    if isinstance(decision_value, str):
+        lines.append(decision_value.strip() or "_(empty)_")
+    else:
+        lines.append("```json")
+        lines.append(json.dumps(decision_value, indent=2, default=str))
+        lines.append("```")
+    lines.append("")
+
+    section_titles = {
+        "market_report": "Market analyst report",
+        "sentiment_report": "Social sentiment report",
+        "news_report": "News report",
+        "fundamentals_report": "Fundamentals report",
+    }
+    # Custom-agent sections sit between the four built-in analyst
+    # sections and the bull/bear debate so they read in topic order.
+    for _role, (rk, rt) in CUSTOM_ROLE_REGISTRY.items():
+        section_titles[rk] = rt
+    section_titles.update({
+        "investment_plan": "Research manager — investment plan",
+        "trader_investment_plan": "Trader — investment plan",
+        "final_trade_decision": "Risk judge — final trade decision",
+        "alpaca_account_snapshot": "Alpaca account snapshot (read-only)",
+    })
+    for key, title in section_titles.items():
+        if key in reports and isinstance(reports[key], str) and reports[key].strip():
+            lines.append(f"## {title}")
+            lines.append("")
+            lines.append(reports[key].strip())
+            lines.append("")
+
+    debates = [
+        ("investment_debate_state", "Bull/Bear debate"),
+        ("risk_debate_state", "Risk team debate"),
+    ]
+    for key, title in debates:
+        debate = reports.get(key)
+        if isinstance(debate, dict) and any(debate.values()):
+            lines.append(f"## {title}")
+            lines.append("")
+            for sub_key, sub_val in debate.items():
+                if not sub_val:
+                    continue
+                if isinstance(sub_val, str) and sub_val.strip():
+                    lines.append(f"### {sub_key}")
+                    lines.append("")
+                    lines.append(sub_val.strip())
+                    lines.append("")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run(config_path: Path, dry_run: bool = False) -> int:
+    load_dotenv(REPO_ROOT / ".env")
+    with open(config_path) as f:
+        yaml_cfg = yaml.safe_load(f) or {}
+
+    cfg, spec = _build_config(yaml_cfg)
+
+    if dry_run:
+        # Validate config and import only — useful for CI.
+        print(json.dumps(
+            {
+                "provider": cfg["llm_provider"],
+                "deep_think_llm": cfg["deep_think_llm"],
+                "quick_think_llm": cfg["quick_think_llm"],
+                "tickers": spec.tickers,
+                "trade_date": spec.trade_date,
+                "selected_analysts": spec.selected_analysts,
+                "custom_agents": spec.custom_agents,
+                "data_vendors": cfg["data_vendors"],
+            },
+            indent=2,
+        ))
+        return 0
+
+    _check_provider_key(cfg["llm_provider"])
+    spec.output_dir.mkdir(parents=True, exist_ok=True)
+
+    graph = TradingAgentsGraph(
+        selected_analysts=spec.selected_analysts,
+        debug=spec.debug,
+        config=cfg,
+    )
+
+    rc = 0
+    for ticker in spec.tickers:
+        print(f"\n[scaffold] === {ticker} @ {spec.trade_date} ===")
+        try:
+            final_state, decision = graph.propagate(ticker, spec.trade_date)
+        except Exception as exc:  # noqa: BLE001 — top-level CLI surface
+            print(f"[scaffold] {ticker} failed: {exc}", file=sys.stderr)
+            rc = 1
+            continue
+
+        stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+        out_json = spec.output_dir / f"{ticker}_{spec.trade_date}_{stamp}.json"
+        out_md = spec.output_dir / f"{ticker}_{spec.trade_date}_{stamp}.md"
+
+        decision_summary = _summarize_decision(decision)
+        reports = _extract_reports(final_state)
+
+        alpaca_block = _maybe_alpaca_snapshot(cfg)
+        if alpaca_block:
+            if alpaca_block.get("snapshot_md"):
+                reports["alpaca_account_snapshot"] = alpaca_block["snapshot_md"]
+
+        custom_results: list[Any] = []
+        if spec.custom_agents:
+            try:
+                custom_llm = _build_custom_llm(cfg)
+                custom_results = run_custom_agents(
+                    enabled_roles=spec.custom_agents,
+                    ticker=ticker,
+                    trade_date=spec.trade_date,
+                    llm=custom_llm,
+                    base_reports=reports,
+                )
+                for res in custom_results:
+                    reports[res.report_key] = res.text
+            except Exception as exc:  # noqa: BLE001
+                # Never let a custom-agent failure tank the primary run.
+                print(
+                    f"[scaffold] custom agents failed for {ticker}: {exc!r}",
+                    file=sys.stderr,
+                )
+
+        payload = {
+            "ticker": ticker,
+            "trade_date": spec.trade_date,
+            "provider": cfg["llm_provider"],
+            "deep_think_llm": cfg["deep_think_llm"],
+            "quick_think_llm": cfg["quick_think_llm"],
+            "selected_analysts": spec.selected_analysts,
+            "custom_agents": [
+                {
+                    "role": r.role,
+                    "report_key": r.report_key,
+                    "data_available": r.data_available,
+                }
+                for r in custom_results
+            ],
+            **decision_summary,
+            "reports": reports,
+            "final_state": _to_jsonable(final_state),
+        }
+        if alpaca_block:
+            payload["alpaca"] = alpaca_block.get("manifest", {})
+            if "account_snapshot" in alpaca_block:
+                payload["alpaca"]["account_snapshot"] = alpaca_block["account_snapshot"]
+            if "positions" in alpaca_block:
+                payload["alpaca"]["positions"] = alpaca_block["positions"]
+            if "error" in alpaca_block:
+                payload["alpaca"]["error"] = alpaca_block["error"]
+        with open(out_json, "w") as f:
+            json.dump(payload, f, indent=2, default=str)
+        print(f"[scaffold] wrote {out_json.relative_to(REPO_ROOT)}")
+
+        # Emit a human-readable Markdown report when we have any text.
+        if reports:
+            md = _render_markdown(
+                ticker=ticker,
+                trade_date=spec.trade_date,
+                cfg=cfg,
+                selected_analysts=spec.selected_analysts,
+                reports=reports,
+                decision_summary=decision_summary,
+            )
+            with open(out_md, "w") as f:
+                f.write(md)
+            print(f"[scaffold] wrote {out_md.relative_to(REPO_ROOT)}")
+        else:
+            print(
+                "[scaffold] no rich reports found in final_state; "
+                "skipped Markdown report",
+                file=sys.stderr,
+            )
+    return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--config",
+        default=str(REPO_ROOT / "scaffold" / "configs" / "default.yaml"),
+        help="Path to a YAML config (see scaffold/configs/default.yaml).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate config and library imports, then exit without calling any LLM.",
+    )
+    args = parser.parse_args()
+    return run(Path(args.config), dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
