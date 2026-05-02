@@ -59,6 +59,9 @@ class RunSpec:
     # Post-processing roles run after the LangGraph completes. Empty list
     # means "stay on the four built-in analysts only" — backward-compatible.
     custom_agents: list[str]
+    # Simulation-only knobs (horizons, MC path count, vol source, ...).
+    # Empty dict → fall back to SIMULATION_DEFAULTS in custom_agents.py.
+    simulation_config: dict[str, Any]
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -115,6 +118,14 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
                 f"known roles: {sorted(CUSTOM_ROLE_REGISTRY)}\n"
             )
 
+    sim_block = custom_block.get("simulation") or {}
+    if not isinstance(sim_block, dict):
+        sys.stderr.write(
+            f"[scaffold] custom_agents.simulation must be a mapping; "
+            f"got {type(sim_block).__name__}. Ignoring.\n"
+        )
+        sim_block = {}
+
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
         trade_date=str(run.get("trade_date", "2024-05-10")),
@@ -124,6 +135,7 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         debug=bool(run.get("debug", True)),
         output_dir=output_dir,
         custom_agents=custom_enabled,
+        simulation_config=dict(sim_block),
     )
     return cfg, spec
 
@@ -182,6 +194,23 @@ def _check_provider_key(provider: str) -> None:
             f".env, or change `llm.provider` in your config.\n"
         )
         sys.exit(2)
+
+
+def _display_path(path: Path) -> str:
+    """Return a path string suitable for log output.
+
+    Prefers ``relative_to(REPO_ROOT)`` so logs stay short for the common
+    case where ``output_dir`` lives inside the checkout. Falls back to
+    the absolute path when the output directory has been pointed
+    elsewhere (e.g. ``/tmp/tradingagents_portfolio_runs`` on macOS, an
+    external drive, a CI artifact dir) — earlier versions crashed with
+    ``ValueError: ... is not in the subpath of ...`` on the first
+    ticker that landed there, tanking the rest of the batch.
+    """
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _summarize_decision(decision: Any) -> dict[str, Any]:
@@ -334,6 +363,68 @@ def _maybe_alpaca_snapshot(cfg: dict[str, Any]) -> dict[str, Any] | None:
     return block
 
 
+def _render_simulation_table(sim: dict[str, Any]) -> list[str]:
+    """Format the simulation's structured payload as a Markdown table.
+
+    Returns a list of lines (no trailing blank); the caller decides how
+    to splice them in. Returns an empty list if the structured payload
+    has no usable horizon data so the section stays clean.
+    """
+    horizons = sim.get("horizons") or {}
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for name, block in horizons.items():
+        if isinstance(block, dict) and block.get("data_available"):
+            rows.append((name, block))
+    if not rows:
+        return []
+    out: list[str] = []
+    inputs = sim.get("inputs") or {}
+    last_price = inputs.get("last_price")
+    annual_vol = inputs.get("annual_vol")
+    vol_source = inputs.get("vol_source")
+    method = sim.get("method", "?")
+    out.append(
+        f"_Method:_ `{method}` · _Last price:_ `{last_price}` · "
+        f"_Annual vol:_ `{annual_vol}` · _Vol source:_ `{vol_source}`"
+    )
+    out.append("")
+    out.append(
+        "| Horizon | Days | Bear (p10) | Base (p50) | Bull (p90) | "
+        "p5 | p25 | p50 | p75 | p95 |"
+    )
+    out.append(
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    )
+    for name, block in rows:
+        sc = block.get("scenarios", {}) or {}
+        pc = block.get("percentiles", {}) or {}
+        days = block.get("trading_days", "?")
+        out.append(
+            f"| `{name}` | {days} | {sc.get('bear')} | {sc.get('base')} | "
+            f"{sc.get('bull')} | {pc.get('p5')} | {pc.get('p25')} | "
+            f"{pc.get('p50')} | {pc.get('p75')} | {pc.get('p95')} |"
+        )
+    caveats = sim.get("caveats") or []
+    if caveats:
+        out.append("")
+        out.append("**Caveats:**")
+        for c in caveats:
+            out.append(f"- {c}")
+    factors = sim.get("factor_impacts") or {}
+    if factors:
+        out.append("")
+        out.append("**Factor inputs available to the simulation:**")
+        for fname, fblock in factors.items():
+            if not isinstance(fblock, dict):
+                continue
+            avail = "✓" if fblock.get("available") else "✗"
+            out.append(
+                f"- {avail} `{fname}` — {fblock.get('source', 'n/a')}: "
+                f"{fblock.get('note', '')}"
+            )
+    return out
+
+
 def _render_markdown(
     ticker: str,
     trade_date: str,
@@ -397,6 +488,14 @@ def _render_markdown(
             lines.append("")
             lines.append(reports[key].strip())
             lines.append("")
+            # Right after the simulation narrative, also emit the
+            # structured per-horizon table when we have one. Keeps the
+            # numbers easy to scan even if the LLM prose drifts.
+            if key == "simulation_report":
+                sim_data = reports.get("simulation_data")
+                if isinstance(sim_data, dict):
+                    lines.extend(_render_simulation_table(sim_data))
+                    lines.append("")
 
     debates = [
         ("investment_debate_state", "Bull/Bear debate"),
@@ -438,6 +537,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 "trade_date": spec.trade_date,
                 "selected_analysts": spec.selected_analysts,
                 "custom_agents": spec.custom_agents,
+                "simulation_config": spec.simulation_config,
                 "data_vendors": cfg["data_vendors"],
             },
             indent=2,
@@ -485,9 +585,15 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     trade_date=spec.trade_date,
                     llm=custom_llm,
                     base_reports=reports,
+                    simulation_config=spec.simulation_config,
                 )
                 for res in custom_results:
                     reports[res.report_key] = res.text
+                    # Surface the simulation's structured payload as a
+                    # sidecar so downstream tools can consume the
+                    # numbers without re-parsing the Markdown.
+                    if res.role == "simulation" and res.structured is not None:
+                        reports["simulation_data"] = res.structured
             except Exception as exc:  # noqa: BLE001
                 # Never let a custom-agent failure tank the primary run.
                 print(
@@ -514,6 +620,13 @@ def run(config_path: Path, dry_run: bool = False) -> int:
             "reports": reports,
             "final_state": _to_jsonable(final_state),
         }
+        # Pull the simulation's structured payload up to a top-level
+        # `simulation` key for easy downstream consumption (jq, dashboards).
+        sim_result = next(
+            (r for r in custom_results if r.role == "simulation"), None
+        )
+        if sim_result is not None and sim_result.structured is not None:
+            payload["simulation"] = sim_result.structured
         if alpaca_block:
             payload["alpaca"] = alpaca_block.get("manifest", {})
             if "account_snapshot" in alpaca_block:
@@ -524,7 +637,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 payload["alpaca"]["error"] = alpaca_block["error"]
         with open(out_json, "w") as f:
             json.dump(payload, f, indent=2, default=str)
-        print(f"[scaffold] wrote {out_json.relative_to(REPO_ROOT)}")
+        print(f"[scaffold] wrote {_display_path(out_json)}")
 
         # Emit a human-readable Markdown report when we have any text.
         if reports:
@@ -538,7 +651,7 @@ def run(config_path: Path, dry_run: bool = False) -> int:
             )
             with open(out_md, "w") as f:
                 f.write(md)
-            print(f"[scaffold] wrote {out_md.relative_to(REPO_ROOT)}")
+            print(f"[scaffold] wrote {_display_path(out_md)}")
         else:
             print(
                 "[scaffold] no rich reports found in final_state; "

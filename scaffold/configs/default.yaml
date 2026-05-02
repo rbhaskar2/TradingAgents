@@ -63,8 +63,26 @@ output_language: "English"
 #   - options    — derivatives / options chain analyst (yfinance options)
 #   - macro      — macro / sector context analyst (yfinance metadata)
 #   - valuation  — equity valuation analyst (yfinance multiples)
+#   - simulation — scenario / Monte Carlo price-path analyst (yfinance
+#                  6-month history → annualized vol → GBM percentiles
+#                  per horizon, plus a factor-impact breakdown)
 # Leave the list empty to keep behaviour identical to earlier scaffold
 # versions. If yfinance has no data for a role on a given ticker, that
 # role still produces a clearly-labelled "Data unavailable" section.
 custom_agents:
   enabled: []
+  # Simulation-only knobs. Ignored unless `simulation` is in `enabled`.
+  simulation:
+    # Forecast horizons. Supported: 1_week, 1_month, 3_months.
+    horizons: ["1_week", "1_month", "3_months"]
+    # Monte Carlo path count. 2000 is plenty for stable percentiles.
+    monte_carlo_paths: 2000
+    # "yfinance" → annualized vol from the last ~6 months of closes.
+    # "heuristic" → fixed 30% annualized vol (useful for stress runs
+    # or environments without internet).
+    volatility_source: "yfinance"
+    # Emit the per-factor availability/source breakdown. Disable to
+    # save a bit of LLM context; the structured JSON is unaffected.
+    include_factor_impacts: true
+    # Fixed seed → reproducible bands across runs. Change to taste.
+    random_seed: 1729

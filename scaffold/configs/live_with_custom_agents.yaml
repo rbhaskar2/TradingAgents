@@ -1,6 +1,12 @@
 # Example "everything on" config: all four built-in analysts plus the
-# three post-processing custom roles. Use this when you want the longest
-# possible report; it is also the slowest / most expensive to run.
+# four post-processing custom roles (options / macro / valuation /
+# simulation). Use this when you want the longest possible report;
+# it is also the slowest / most expensive to run.
+#
+# This config is what portfolio-style batch runs should start from:
+# `simulation` is enabled by default so each ticker gets bear/base/bull
+# scenarios + Monte Carlo percentiles for 1-week / 1-month / 3-month
+# horizons.
 
 run:
   tickers: ["NVDA"]
@@ -30,5 +36,13 @@ output_language: "English"
 
 # Post-processing roles run after the graph completes. Drop any of these
 # to skip its section; an empty list disables custom roles entirely.
+# `simulation` is enabled by default in this batch-style config — see
+# README for the full list of options.
 custom_agents:
-  enabled: ["options", "macro", "valuation"]
+  enabled: ["options", "macro", "valuation", "simulation"]
+  simulation:
+    horizons: ["1_week", "1_month", "3_months"]
+    monte_carlo_paths: 2000
+    volatility_source: "yfinance"
+    include_factor_impacts: true
+    random_seed: 1729
