@@ -1,0 +1,288 @@
+# TradingAgents — Runnable Scaffold
+
+A thin, configurable wrapper around the upstream
+[`tradingagents`](https://github.com/TauricResearch/TradingAgents) library.
+The scaffold does not reimplement any agent logic — it just makes the
+library easy to run from a YAML config and saves a JSON summary per run.
+
+> **Education / research only.** This software is not financial,
+> investment, or trading advice and does not place real orders. The
+> upstream framework explicitly states that performance varies with
+> models, prompts, data quality, and randomness; treat any output as a
+> research artifact, not a recommendation.
+
+## What you get
+
+- `configs/default.yaml` — a documented YAML config (tickers, trade
+  date, LLM provider, models, debate depth, data vendors).
+- `run.py` — loads the YAML, merges it onto the library's
+  `DEFAULT_CONFIG`, instantiates `TradingAgentsGraph`, and runs
+  `.propagate()` for each ticker.
+- `runs/` — JSON output per run (gitignored).
+
+The scaffold does **not** wrap the interactive CLI; for that, use the
+upstream command directly (`tradingagents` or `python -m cli.main`).
+
+## Setup
+
+From the repo root:
+
+```bash
+# 1. Install the upstream package and the scaffold's two extra deps.
+pip install -e .
+pip install pyyaml python-dotenv
+
+# 2. Provide an LLM API key. Either export it, or copy .env.example to
+#    .env and fill it in. The scaffold loads .env automatically.
+cp .env.example .env
+# then edit .env and set the key for whichever provider you'll use
+```
+
+### Installing from `/tmp/tradingagents_alpaca_update.zip`
+
+If you were given a zip update (e.g. from a colleague or a pinned
+build), unpack it on top of a fresh checkout and reinstall:
+
+```bash
+# From the repo root, after `git clone` or pulling main:
+unzip -o /tmp/tradingagents_alpaca_update.zip -d .
+
+# Reinstall the package so the new files are picked up:
+pip install -e .
+pip install pyyaml python-dotenv requests
+```
+
+The `requests` install is a no-op if it is already pulled in by the
+upstream package — listing it explicitly here keeps the
+`alpaca_quote.py` smoke test usable in minimal environments.
+
+### Alpaca credentials
+
+If you plan to use the Alpaca integration (live data + account snapshot,
+or the `alpaca_quote.py` smoke test), add the following to your `.env`
+file at the repo root:
+
+```bash
+ALPACA_API_KEY=PK...        # from https://app.alpaca.markets
+ALPACA_SECRET_KEY=...
+# Legacy header-style names are accepted as fallbacks:
+# APCA_API_KEY_ID=PK...
+# APCA_API_SECRET_KEY=...
+```
+
+Order placement is **disabled in code** regardless of which keys you
+set — every endpoint exposed here is read-only.
+
+### Required API keys
+
+Set the key matching `llm.provider` in your config. Only one is required.
+
+| Provider     | Env var                |
+|--------------|------------------------|
+| `openai`     | `OPENAI_API_KEY`       |
+| `google`     | `GOOGLE_API_KEY`       |
+| `anthropic`  | `ANTHROPIC_API_KEY`    |
+| `xai`        | `XAI_API_KEY`          |
+| `deepseek`   | `DEEPSEEK_API_KEY`     |
+| `dashscope`  | `DASHSCOPE_API_KEY`    |
+| `zhipu`      | `ZHIPU_API_KEY`        |
+| `openrouter` | `OPENROUTER_API_KEY`   |
+| `azure`      | `AZURE_OPENAI_API_KEY` (plus the other vars in `.env.enterprise.example`) |
+| `ollama`     | none (local)           |
+
+If you set `data_vendors.*` to `alpha_vantage`, also set
+`ALPHA_VANTAGE_API_KEY`. The default (`yfinance`) needs no key.
+
+## Run
+
+```bash
+# Sanity-check config and imports without calling any LLM.
+python scaffold/run.py --dry-run
+
+# Real run with the default config (NVDA @ 2024-05-10, OpenAI mini models).
+python scaffold/run.py
+
+# Custom config.
+python scaffold/run.py --config scaffold/configs/my_run.yaml
+```
+
+Each successful run writes two files under `runs/`, both stamped
+`<TICKER>_<DATE>_<UTC_TIMESTAMP>`:
+
+- **`*.json`** — full machine-readable artifact:
+  - `decision` / `format` — the short processed signal (e.g. `"Underweight"`),
+    same as before. Preserved for any tooling that already reads it.
+  - `reports` — the rich text from each agent extracted from
+    `final_state`: `market_report`, `sentiment_report`, `news_report`,
+    `fundamentals_report`, `investment_plan` (research manager),
+    `trader_investment_plan`, `final_trade_decision` (risk judge),
+    plus `investment_debate_state` and `risk_debate_state` (bull/bear
+    and risk team back-and-forth) and `messages` (the LangGraph message
+    trail, JSON-normalized). When `custom_agents.enabled` is set, the
+    enabled roles add `options_report`, `macro_report`,
+    `valuation_report`, `congress_trading_report`,
+    `whale_activity_report`, and/or `insider_trading_report` here too.
+  - `custom_agents` — list of `{role, report_key, data_available, provider}`
+    entries describing which post-processing roles ran, whether the
+    upstream feed returned usable data, and which provider was used.
+  - `final_state` — the entire LangGraph `final_state` dict, best-effort
+    converted to JSON (pydantic models → `model_dump()`, LangChain
+    messages → `{type, name, content}`, anything else → `repr()`). Use
+    this when you need a field the `reports` block didn't surface.
+- **`*.md`** — human-readable Markdown report with the same content,
+  laid out as headed sections so you can read it in any Markdown viewer.
+  Open it with your editor, GitHub preview, or `glow` / `mdcat`.
+
+> If `propagate()` ever returns a `final_state` shape the scaffold
+> doesn't recognize (e.g. not a dict), the JSON is still written and
+> the Markdown report is skipped with a stderr note — the run does not
+> fail.
+
+### Reading the report
+
+```bash
+# Latest run for NVDA, in your terminal
+ls -t scaffold/runs/NVDA_*.md | head -1 | xargs less
+
+# Or open it in your editor
+ls -t scaffold/runs/NVDA_*.md | head -1 | xargs ${EDITOR:-open}
+
+# Pull just one section out of the JSON with jq
+jq -r '.reports.final_trade_decision' scaffold/runs/NVDA_*.json | tail -1
+```
+
+## Editing the config
+
+Open `configs/default.yaml`. Common changes:
+
+- **Symbols / date** — `run.tickers`, `run.trade_date`. The trade date
+  is the "as-of" date; data is pulled up to (not beyond) it.
+- **Cheaper / faster models** — set both `llm.deep_think_model` and
+  `llm.quick_think_model` to a smaller model (e.g. `gpt-5.4-mini`,
+  `gemini-3-flash`, `claude-haiku-4-5-20251001`).
+- **Local models** — `llm.provider: ollama`, set
+  `llm.backend_url: http://localhost:11434`, and pick an Ollama-served
+  model name in the two model fields.
+- **Drop analysts to speed up** — shrink
+  `run.selected_analysts` (e.g. `["market", "fundamentals"]`).
+- **Crash recovery** — `checkpoint_enabled: true` makes LangGraph
+  persist state after each node so a crashed run can resume.
+
+### Enabling and disabling agents
+
+There are **two layers** of agents in the scaffold:
+
+1. **Built-in analysts** (run inside the upstream LangGraph). Toggle via
+   `run.selected_analysts`. Valid entries:
+   - `market` — price/technical analyst.
+   - `social` — social-media / sentiment analyst (enabled in the
+     default config).
+   - `news` — news analyst.
+   - `fundamentals` — fundamentals analyst.
+   Drop any entry from the list to skip that node entirely. Empty list
+   is rejected by the upstream graph.
+
+2. **Custom post-processing roles** (run *after* the graph, using the
+   same configured LLM). Toggle via `custom_agents.enabled`. Valid
+   entries:
+   - `options` — derivatives / options analyst (uses the yfinance
+     option chain when available).
+   - `macro` — macro / sector analyst (uses yfinance ticker metadata).
+   - `valuation` — equity-valuation analyst (uses yfinance multiples).
+   - `congress_trading` — STOCK Act / congressional buying-trend analyst.
+     No zero-key public feed ships with the scaffold; setting
+     `QUIVER_API_KEY` or `CAPITOLTRADES_API_KEY` is detected (a future
+     PR can wire a real client). Until then this role always renders
+     a clearly-labelled "Data unavailable" structural section — it
+     never fabricates filings, names, or transaction sizes.
+   - `whale_activity` — institutional / large-holder / unusual-volume
+     analyst. Default uses yfinance's free institutional-holders +
+     volume snapshot; setting `WHALE_WISDOM_API_KEY` or
+     `UNUSUAL_WHALES_API_KEY` is detected for future paid clients.
+   - `insider_trading` — Form 4 officer/director transactions
+     analyst. Default uses yfinance's mirror of Yahoo Finance insider
+     data; setting `FINNHUB_API_KEY` or `SEC_API_KEY` is detected.
+   Each enabled role appends a Markdown section and a `reports.<role>_report`
+   entry to the JSON. If a feed has no data for the role on the given
+   ticker, the section still renders — clearly tagged with a
+   **"Data unavailable"** caveat — and the overall run does not fail.
+
+   ```yaml
+   custom_agents:
+     enabled:
+       - options
+       - macro
+       - valuation
+       - congress_trading
+       - whale_activity
+       - insider_trading
+     # Optional per-role provider hint, recorded on the run output.
+     providers:
+       congress_trading: "stub"      # or "quiverquant" / "capitoltrades"
+       whale_activity: "yfinance"    # or "whalewisdom" / "unusualwhales"
+       insider_trading: "yfinance"   # or "finnhub" / "sec_edgar"
+   ```
+
+   See `configs/live_with_custom_agents.yaml` for a copy-pastable
+   example. Set `enabled: []` (or omit the block) for behaviour
+   identical to earlier scaffold versions.
+
+   **Portfolio-batch guidance.** When running across a multi-symbol
+   portfolio (e.g. via `run_portfolio_tradingagents.sh`), enabling
+   `congress_trading`, `whale_activity`, and `insider_trading` by
+   default is fine: every section degrades to a structural
+   "Data unavailable" placeholder if no provider is configured, so a
+   batch never breaks on missing keys. Disable a role only if you
+   want to shorten the report or save LLM tokens.
+
+## Validating the install
+
+```bash
+# Library tests (no network, no API keys required).
+python -m pytest tests/ -q
+
+# Smoke check: imports + config merge work end-to-end.
+python scaffold/run.py --dry-run
+```
+
+### Quote-test (Alpaca credentials smoke test)
+
+`scaffold/alpaca_quote.py` is a tiny, read-only CLI that fetches the
+latest NBBO quote for one or more tickers. It uses the same Alpaca
+credentials and module the live-data integration uses, so a successful
+quote print confirms your credentials, network path, and install all
+work:
+
+```bash
+# Single ticker
+python scaffold/alpaca_quote.py UNH
+
+# Several tickers in one call
+python scaffold/alpaca_quote.py NVDA AAPL TSLA
+
+# Force the paper endpoint association (defaults to live)
+python scaffold/alpaca_quote.py --mode paper UNH
+```
+
+Behaviour:
+
+- Loads `.env` from the repo root automatically when `python-dotenv`
+  is installed; otherwise reads the same env vars (`ALPACA_API_KEY` /
+  `ALPACA_SECRET_KEY`, with `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY`
+  as fallbacks).
+- Exits non-zero with a clear stderr message if credentials, config,
+  or required dependencies are missing.
+- Does **not** place orders. The Alpaca client raises
+  `AlpacaOrderPlacementDisabled` if any order-submission code path is
+  reached, by design.
+
+## Caveats
+
+- A real run calls the LLM provider many times (analysts + debate +
+  risk team + manager). Cost depends on the chosen models and debate
+  rounds. Start with `gpt-5.4-mini` (or a Haiku/Flash equivalent) and
+  `max_debate_rounds: 1` until you know what you're paying for.
+- yfinance occasionally rate-limits; if you see empty data for a recent
+  date, retry, switch to `alpha_vantage`, or pick an earlier date.
+- The decision the framework returns is a research artifact. It does
+  not place orders and is not a recommendation to trade.
