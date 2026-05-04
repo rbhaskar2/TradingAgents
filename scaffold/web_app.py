@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -57,6 +58,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable
+from urllib import error as urllib_error
+from urllib import request as urllib_request
 from urllib.parse import parse_qs, unquote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -242,6 +245,9 @@ _JOB_LOCK = threading.Lock()
 JOBS: "dict[str, Job]" = {}
 JOB_ORDER: deque[str] = deque(maxlen=200)
 
+# Terminal statuses cannot be cancelled — they're already done.
+_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "error", "cancelled"})
+
 
 class Job:
     """A single background subprocess invocation."""
@@ -249,7 +255,8 @@ class Job:
     __slots__ = (
         "id", "cmd", "mode", "tickers", "status", "created_at",
         "started_at", "ended_at", "returncode", "log", "log_lock",
-        "log_path", "output_dir", "csv_path",
+        "log_path", "output_dir", "csv_path", "deep_model", "quick_model",
+        "_proc", "_cancel_requested", "_state_lock",
     )
 
     def __init__(
@@ -260,6 +267,8 @@ class Job:
         tickers: list[str],
         output_dir: Path,
         csv_path: Path | None,
+        deep_model: str | None = None,
+        quick_model: str | None = None,
     ) -> None:
         self.id = uuid.uuid4().hex[:12]
         self.cmd = list(cmd)
@@ -274,6 +283,11 @@ class Job:
         self.log_lock = threading.Lock()
         self.output_dir = Path(output_dir)
         self.csv_path = Path(csv_path) if csv_path else None
+        self.deep_model = deep_model
+        self.quick_model = quick_model
+        self._proc: Any = None
+        self._cancel_requested = False
+        self._state_lock = threading.Lock()
         log_dir = SCAFFOLD / "runs" / "_web_logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = log_dir / f"job_{self.id}.log"
@@ -300,6 +314,10 @@ class Job:
             "returncode": self.returncode,
             "command": " ".join(_shquote(x) for x in self.cmd),
             "log_tail": self.log_tail(50),
+            "deep_model": self.deep_model,
+            "quick_model": self.quick_model,
+            "cancellable": self.status not in _TERMINAL_STATUSES,
+            "cancel_requested": self._cancel_requested,
         }
 
 
@@ -339,15 +357,21 @@ def update_status(job: Job, status: str) -> None:
 
 def run_job(job: Job, *, runner: Any | None = None) -> None:
     """Start the subprocess for ``job``. ``runner`` lets tests inject a fake."""
-    update_status(job, "running")
+    # Honor cancellation requested while still queued — never spawn at all.
+    with job._state_lock:
+        if job._cancel_requested:
+            job.append_log("[web_app] job cancelled before execution")
+            job.returncode = None
+            update_status(job, "cancelled")
+            return
+        update_status(job, "running")
     try:
         env = os.environ.copy()
         env.setdefault("PYTHONUNBUFFERED", "1")
         # Use Popen so we can stream output; the runner hook lets the
         # unit tests substitute a fake without touching subprocess.
         opener = runner or subprocess.Popen
-        proc = opener(  # type: ignore[operator]
-            job.cmd,
+        popen_kwargs: dict[str, Any] = dict(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             cwd=str(REPO_ROOT),
@@ -355,6 +379,25 @@ def run_job(job: Job, *, runner: Any | None = None) -> None:
             text=True,
             bufsize=1,
         )
+        # Put the child in its own process group on POSIX so a cancel
+        # can deliver SIGTERM to the whole tree (run_one_go.py shells
+        # out further). On Windows, CREATE_NEW_PROCESS_GROUP serves the
+        # same purpose for CTRL_BREAK_EVENT.
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        elif os.name == "nt":  # pragma: no cover — posix-only test env
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc = opener(job.cmd, **popen_kwargs)  # type: ignore[operator]
+
+        with job._state_lock:
+            job._proc = proc
+            # If cancellation was requested between the queued check and
+            # the spawn, terminate immediately rather than waiting on
+            # the read loop to notice.
+            if job._cancel_requested:
+                _terminate_proc(proc)
+
         with open(job.log_path, "w", encoding="utf-8") as fh:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -363,11 +406,123 @@ def run_job(job: Job, *, runner: Any | None = None) -> None:
                 job.append_log(line)
         rc = proc.wait()
         job.returncode = rc
-        update_status(job, "succeeded" if rc == 0 else "failed")
+        with job._state_lock:
+            if job._cancel_requested:
+                job.append_log(
+                    f"[web_app] job cancelled (exit code {rc})")
+                update_status(job, "cancelled")
+            else:
+                update_status(job, "succeeded" if rc == 0 else "failed")
     except Exception as exc:  # pragma: no cover — defensive only
         job.append_log(f"[web_app] runner error: {exc!r}")
         job.returncode = -1
         update_status(job, "error")
+    finally:
+        with job._state_lock:
+            job._proc = None
+
+
+def _terminate_proc(proc: Any, *, kill_after: float = 5.0) -> None:
+    """Best-effort terminate the subprocess (and its group on POSIX).
+
+    Sends SIGTERM, then SIGKILL after ``kill_after`` seconds if the
+    process is still alive. Safe to call on already-exited processes.
+    """
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return
+    try:
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                # Group may have already exited; fall back to plain terminate
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        else:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    except Exception:  # pragma: no cover — defensive
+        pass
+
+    def _force_kill():
+        try:
+            if proc.poll() is None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:  # pragma: no cover — defensive
+            pass
+
+    threading.Timer(kill_after, _force_kill).start()
+
+
+def cancel_job(job: Job) -> dict:
+    """Cancel a queued or running job. Idempotent.
+
+    Returns a dict with the new (or unchanged) status and a short
+    message describing what happened. Finished jobs cannot be
+    cancelled — callers should surface this to the user.
+    """
+    with job._state_lock:
+        if job.status in _TERMINAL_STATUSES:
+            return {
+                "status": job.status,
+                "cancelled": False,
+                "message": f"job already {job.status}; cannot cancel",
+            }
+        already_requested = job._cancel_requested
+        job._cancel_requested = True
+
+        if job.status == "queued":
+            # Mark as cancelled now; run_job will see the flag and exit
+            # without spawning. We still flip status here so the UI
+            # reflects it immediately.
+            job.append_log("[web_app] cancel requested; job was queued")
+            update_status(job, "cancelled")
+            return {
+                "status": "cancelled",
+                "cancelled": True,
+                "message": "queued job cancelled before execution",
+            }
+
+        # Running — signal the subprocess. The reader thread will pick
+        # up EOF, set status to ``cancelled``, and clean up.
+        proc = job._proc
+        if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
+            job.append_log("[web_app] cancel requested; terminating subprocess")
+            _terminate_proc(proc)
+            return {
+                "status": job.status,
+                "cancelled": True,
+                "message": (
+                    "cancel re-requested; subprocess re-signalled"
+                    if already_requested
+                    else "cancellation signalled; status will flip to cancelled"
+                ),
+            }
+        # Process slot is empty (race: just spawned or just exited).
+        # Setting _cancel_requested above is enough — the read loop or
+        # the spawn path will honor it.
+        return {
+            "status": job.status,
+            "cancelled": True,
+            "message": "cancel flag set; awaiting runner",
+        }
 
 
 def submit_job(job: Job) -> None:
@@ -437,6 +592,65 @@ def safe_report_path(rel: str, runs_dir: Path = RUNS_DIR) -> Path:
 # ---------------------------------------------------------------------------
 # Preflight wrapper
 # ---------------------------------------------------------------------------
+
+
+def list_ollama_models(
+    host: str = "127.0.0.1",
+    port: int = 11434,
+    *,
+    fetcher: Any | None = None,
+    timeout: float = 3.0,
+) -> dict:
+    """Query the local Ollama daemon for installed models.
+
+    Returns ``{"ok": bool, "host": ..., "port": ..., "models": [...],
+               "error": str | None}``.
+    Never raises — callers expect a JSON-serializable payload either
+    way (the UI treats ``ok=False`` as "fall back to text input").
+    """
+    url = f"http://{host}:{port}/api/tags"
+
+    def _default_fetcher(u: str) -> tuple[int, bytes]:
+        req = urllib_request.Request(u, headers={"User-Agent": "tradingagents-webui"})
+        try:
+            with urllib_request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+                return resp.status, resp.read(1 << 20)  # 1 MiB cap
+        except urllib_error.HTTPError as exc:
+            return exc.code, b""
+
+    fetch = fetcher or _default_fetcher
+    base = {"host": host, "port": port}
+    try:
+        code, body = fetch(url)
+    except OSError as exc:
+        return {**base, "ok": False, "models": [], "error": f"unreachable: {exc}"}
+    if code != 200:
+        return {**base, "ok": False, "models": [], "error": f"HTTP {code}"}
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError) as exc:
+        return {**base, "ok": False, "models": [], "error": f"bad JSON: {exc}"}
+
+    models: list[dict] = []
+    for m in data.get("models") or []:
+        if not isinstance(m, dict):
+            continue
+        name = m.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        # Only surface names that pass the same validator we use for
+        # CLI args, so the UI can submit them without further escaping.
+        try:
+            validate_model(name, "ollama-model")
+        except ValueError:
+            continue
+        models.append({
+            "name": name,
+            "size": m.get("size"),
+            "modified_at": m.get("modified_at"),
+        })
+    models.sort(key=lambda m: m["name"].lower())
+    return {**base, "ok": True, "models": models, "error": None}
 
 
 def run_preflight(check_network: bool = False, *, runner: Any | None = None) -> dict:
@@ -509,13 +723,16 @@ INDEX_HTML = """<!doctype html>
       <label>Trade date
         <input type=\"date\" name=\"trade_date\" id=\"trade_date\" value=\"__DEFAULT_DATE__\">
       </label>
-      <label>Deep model
-        <input type=\"text\" name=\"deep_model\" value=\"qwen2.5:14b\">
+      <label>Deep model <span class=\"hint\" id=\"deep-model-hint\"></span>
+        <input type=\"text\" name=\"deep_model\" id=\"deep_model\" value=\"qwen2.5:14b\"
+               list=\"ollama-models\" autocomplete=\"off\">
       </label>
-      <label>Quick model
-        <input type=\"text\" name=\"quick_model\" value=\"qwen2.5:14b\">
+      <label>Quick model <span class=\"hint\" id=\"quick-model-hint\"></span>
+        <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"qwen2.5:14b\"
+               list=\"ollama-models\" autocomplete=\"off\">
       </label>
     </div>
+    <datalist id=\"ollama-models\"></datalist>
 
     <label class=\"full\">Tickers <span class=\"hint\">(space, comma, or newline separated)</span>
       <textarea name=\"tickers\" id=\"tickers\" rows=\"2\" placeholder=\"NVDA AAPL MSFT\"></textarea>
@@ -703,6 +920,8 @@ textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospa
 .badge.running { background: #1f3556; color: var(--accent); }
 .badge.succeeded { background: #103d2a; color: var(--ok); }
 .badge.failed, .badge.error { background: #3d1414; color: var(--fail); }
+.badge.cancelled { background: #2a2a36; color: var(--warn); }
+.cancel-btn { margin-left: auto; }
 .job h3 { margin: 0; font-size: 14px; }
 .job .meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .job pre { margin: 8px 0 0; max-height: 200px; }
@@ -770,19 +989,51 @@ async function refreshJobs() {
 function jobHTML(j) {
   const tickers = (j.tickers || []).join(', ') || '—';
   const tail = (j.log_tail || []).slice(-20).join('\\n');
-  return `<div class="job">
+  const cancelBtn = j.cancellable
+    ? `<button class="link cancel-btn" data-job-id="${escapeHTML(j.id)}" type="button">${j.cancel_requested ? 'Cancelling…' : 'Cancel'}</button>`
+    : '';
+  const models = (j.deep_model || j.quick_model)
+    ? `<br>deep=${escapeHTML(j.deep_model || '?')} · quick=${escapeHTML(j.quick_model || '?')}`
+    : '';
+  return `<div class="job" data-job-id="${escapeHTML(j.id)}">
     <header>
       <span class="badge ${j.status}">${j.status}</span>
       <h3>${j.mode} · ${escapeHTML(tickers)}</h3>
+      ${cancelBtn}
     </header>
     <div class="meta">
-      <code>${escapeHTML(j.command)}</code><br>
+      <code>${escapeHTML(j.command)}</code>${models}<br>
       created ${j.created_at} · started ${j.started_at || '—'} · ended ${j.ended_at || '—'}
       ${j.returncode != null ? '· rc=' + j.returncode : ''}
     </div>
     <pre class="mono">${escapeHTML(tail || '(no output yet)')}</pre>
   </div>`;
 }
+
+async function cancelJob(jobId) {
+  if (!jobId) return;
+  if (!confirm('Cancel job ' + jobId + '?')) return;
+  try {
+    const r = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/cancel', {
+      method: 'POST',
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok && r.status !== 409) {
+      alert('cancel failed: ' + (data.error || data.message || ('HTTP ' + r.status)));
+    }
+  } catch (e) {
+    alert('cancel failed: ' + e);
+  } finally {
+    refreshJobs();
+  }
+}
+
+document.addEventListener('click', (ev) => {
+  const btn = ev.target.closest && ev.target.closest('.cancel-btn');
+  if (!btn) return;
+  ev.preventDefault();
+  cancelJob(btn.getAttribute('data-job-id'));
+});
 
 async function refreshReports() {
   const r = await fetch('/api/reports');
@@ -838,7 +1089,36 @@ $('#preflight-btn').addEventListener('click', async () => {
   }
 });
 
+async function fetchOllamaModels() {
+  const dl = $('#ollama-models');
+  const deepHint = $('#deep-model-hint');
+  const quickHint = $('#quick-model-hint');
+  const setHint = (msg) => {
+    if (deepHint) deepHint.textContent = msg;
+    if (quickHint) quickHint.textContent = msg;
+  };
+  setHint('(loading…)');
+  try {
+    const r = await fetch('/api/ollama/models');
+    const data = await r.json();
+    if (!data.ok || !Array.isArray(data.models) || !data.models.length) {
+      dl.innerHTML = '';
+      setHint(data.error ? '(Ollama: ' + data.error + ' — type a model name)'
+                         : '(Ollama unreachable — type a model name)');
+      return;
+    }
+    dl.innerHTML = data.models.map(m =>
+      `<option value="${escapeHTML(m.name)}"></option>`
+    ).join('');
+    setHint('(' + data.models.length + ' local models)');
+  } catch (e) {
+    dl.innerHTML = '';
+    setHint('(Ollama unreachable — type a model name)');
+  }
+}
+
 window._defaultDate = $('#trade_date').value;
+fetchOllamaModels();
 refreshJobs();
 refreshReports();
 setInterval(refreshJobs, 4000);
@@ -1077,6 +1357,9 @@ class _Handler(BaseHTTPRequestHandler):
             check_net = qs.get("network", ["0"])[0] in ("1", "true", "yes")
             self._send_json(HTTPStatus.OK, run_preflight(check_network=check_net))
             return
+        if path == "/api/ollama/models":
+            self._send_json(HTTPStatus.OK, list_ollama_models())
+            return
         if path.startswith("/reports/view/"):
             rel = unquote(path[len("/reports/view/"):])
             try:
@@ -1116,7 +1399,25 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._peer_is_local():
             self._send_text(HTTPStatus.FORBIDDEN, "loopback only")
             return
-        if self.path != "/api/jobs":
+        url = urlparse(self.path)
+        path = url.path
+
+        # Cancel a job — POST /api/jobs/{id}/cancel.
+        m = re.match(r"^/api/jobs/([A-Za-z0-9]+)/cancel/?$", path)
+        if m:
+            jid = m.group(1)
+            j = get_job(jid)
+            if not j:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no such job"})
+                return
+            result = cancel_job(j)
+            code = HTTPStatus.OK
+            if not result.get("cancelled") and j.status in _TERMINAL_STATUSES:
+                code = HTTPStatus.CONFLICT
+            self._send_json(code, {"job_id": j.id, **result})
+            return
+
+        if path != "/api/jobs":
             self._send_text(HTTPStatus.NOT_FOUND, "not found")
             return
 
@@ -1211,6 +1512,8 @@ def build_job_from_form(form: dict) -> Job:
         tickers=tickers,
         output_dir=RUNS_DIR,
         csv_path=csv_path,
+        deep_model=deep_model,
+        quick_model=quick_model,
     )
 
 

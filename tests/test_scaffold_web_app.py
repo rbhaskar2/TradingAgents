@@ -638,6 +638,370 @@ class TestMarkdown:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Job cancellation
+# ---------------------------------------------------------------------------
+
+
+class _CancellableFakeProc:
+    """Fake subprocess.Popen that blocks on stdout until terminate()."""
+
+    def __init__(self):
+        self.pid = 99999  # not used (we patch _terminate_proc)
+        self._terminate_event = threading.Event()
+        self._exit_event = threading.Event()
+        self._returncode: int | None = None
+        self.terminated = False
+
+        outer = self
+
+        class _Stdout:
+            def __iter__(self):
+                # Yield one line, then block for terminate, then EOF.
+                yield "started\n"
+                outer._terminate_event.wait(timeout=5.0)
+
+            def __next__(self):  # not used by run_job
+                raise StopIteration
+
+        self.stdout = _Stdout()
+
+    def poll(self):
+        return self._returncode
+
+    def terminate(self):
+        self.terminated = True
+        self._returncode = -15
+        self._terminate_event.set()
+        self._exit_event.set()
+
+    def kill(self):
+        self.terminate()
+
+    def wait(self):
+        self._exit_event.wait(timeout=5.0)
+        return self._returncode if self._returncode is not None else 0
+
+
+@pytest.mark.unit
+class TestJobCancellation:
+    def _make_job(self, tmp_path):
+        job = web_app.Job(
+            cmd=[sys.executable, "-c", "pass"], mode="single",
+            tickers=["NVDA"], output_dir=tmp_path, csv_path=None,
+            deep_model="qwen2.5:14b", quick_model="qwen2.5:14b",
+        )
+        log_dir = tmp_path / "runs" / "_web_logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        job.log_path = log_dir / f"job_{job.id}.log"
+        return job
+
+    def test_cancel_queued_job_marks_cancelled_and_skips_spawn(self, tmp_path):
+        job = self._make_job(tmp_path)
+        # Cancel before run_job is invoked — the runner must NOT be called.
+        result = web_app.cancel_job(job)
+        assert result["cancelled"] is True
+        assert job.status == "cancelled"
+        assert any("queued" in line for line in job.log_tail())
+
+        called: list[bool] = []
+
+        def runner(*a, **kw):
+            called.append(True)
+            raise AssertionError("runner must not be invoked for cancelled queued job")
+
+        web_app.run_job(job, runner=runner)
+        assert called == []
+        assert job.status == "cancelled"
+
+    def test_cancel_running_job_terminates_and_flips_status(self, tmp_path, monkeypatch):
+        job = self._make_job(tmp_path)
+
+        proc = _CancellableFakeProc()
+
+        def runner(cmd, **kwargs):
+            return proc
+
+        # Skip the SIGTERM/SIGKILL path — just call proc.terminate() directly.
+        monkeypatch.setattr(web_app, "_terminate_proc",
+                            lambda p, **kw: p.terminate())
+
+        # Run the job in a thread so we can cancel mid-flight.
+        t = threading.Thread(target=web_app.run_job, args=(job,),
+                             kwargs={"runner": runner}, daemon=True)
+        t.start()
+        # Wait for it to enter "running"
+        for _ in range(50):
+            if job.status == "running":
+                break
+            time.sleep(0.02)
+        assert job.status == "running"
+
+        result = web_app.cancel_job(job)
+        assert result["cancelled"] is True
+
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert job.status == "cancelled"
+        assert proc.terminated is True
+
+    def test_cancel_finished_job_is_idempotent_conflict(self, tmp_path):
+        job = self._make_job(tmp_path)
+        runner = _fake_runner_factory(["ok\n"], 0)
+        web_app.run_job(job, runner=runner)
+        assert job.status == "succeeded"
+
+        # First cancel: refused (terminal).
+        result = web_app.cancel_job(job)
+        assert result["cancelled"] is False
+        assert "already" in result["message"]
+        assert job.status == "succeeded"
+
+        # Second cancel: same answer (idempotent).
+        result2 = web_app.cancel_job(job)
+        assert result2["cancelled"] is False
+        assert job.status == "succeeded"
+
+    def test_cancel_already_cancelled_is_idempotent(self, tmp_path):
+        job = self._make_job(tmp_path)
+        web_app.cancel_job(job)  # cancel while queued
+        assert job.status == "cancelled"
+        # Second cancel returns cancelled:False (terminal) but does not raise.
+        result = web_app.cancel_job(job)
+        assert result["cancelled"] is False
+        assert job.status == "cancelled"
+
+    def test_to_dict_exposes_cancellable_flag(self, tmp_path):
+        job = self._make_job(tmp_path)
+        d = job.to_dict()
+        assert d["cancellable"] is True  # queued
+        assert d["cancel_requested"] is False
+        assert d["deep_model"] == "qwen2.5:14b"
+        assert d["quick_model"] == "qwen2.5:14b"
+        web_app.cancel_job(job)
+        d2 = job.to_dict()
+        assert d2["cancellable"] is False
+        assert d2["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# Ollama model listing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestOllamaModels:
+    def test_lists_models_from_fake_daemon(self):
+        body = json.dumps({"models": [
+            {"name": "qwen2.5:14b", "size": 9000000000, "modified_at": "x"},
+            {"name": "llama3.1:8b", "size": 5000000000, "modified_at": "y"},
+            {"name": "garbage with space", "size": 0},  # filtered by validator
+            {"not-a-dict": True},  # skipped
+        ]}).encode()
+        out = web_app.list_ollama_models(fetcher=lambda u: (200, body))
+        assert out["ok"] is True
+        names = [m["name"] for m in out["models"]]
+        assert "qwen2.5:14b" in names
+        assert "llama3.1:8b" in names
+        assert "garbage with space" not in names
+        # sorted case-insensitively
+        assert names == sorted(names, key=str.lower)
+
+    def test_unreachable_returns_ok_false(self):
+        def boom(_):
+            raise OSError("connection refused")
+        out = web_app.list_ollama_models(fetcher=boom)
+        assert out["ok"] is False
+        assert "unreachable" in (out["error"] or "")
+        assert out["models"] == []
+
+    def test_http_non_200(self):
+        out = web_app.list_ollama_models(fetcher=lambda u: (503, b""))
+        assert out["ok"] is False
+        assert "503" in (out["error"] or "")
+
+    def test_bad_json(self):
+        out = web_app.list_ollama_models(fetcher=lambda u: (200, b"not json"))
+        assert out["ok"] is False
+        assert "JSON" in (out["error"] or "")
+
+
+# ---------------------------------------------------------------------------
+# Model name passes through into the constructed argv
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestModelArgs:
+    def test_custom_models_appear_in_argv(self, tmp_path):
+        cmd = web_app.build_command(
+            {
+                "mode": "single",
+                "depth": "lite",
+                "provider": "ollama",
+                "trade_date": "2026-05-01",
+                "deep_model": "llama3.1:8b",
+                "quick_model": "qwen2.5:14b",
+                "dry_run": False,
+                "tickers": ["NVDA"],
+            },
+            csv_path=None, output_dir=tmp_path,
+        )
+        assert "--deep-model" in cmd
+        assert cmd[cmd.index("--deep-model") + 1] == "llama3.1:8b"
+        assert "--quick-model" in cmd
+        assert cmd[cmd.index("--quick-model") + 1] == "qwen2.5:14b"
+
+    @pytest.mark.parametrize("bad", [
+        "foo;rm -rf /", "foo bar", "$(whoami)", "`id`", "foo|bar",
+        "foo&&bar", "foo\nbar", "x" * 200, "",
+    ])
+    def test_shell_meta_in_model_rejected(self, bad, tmp_path):
+        with pytest.raises(ValueError):
+            web_app.build_command(
+                {
+                    "mode": "single",
+                    "depth": "lite",
+                    "provider": "ollama",
+                    "trade_date": "2026-05-01",
+                    "deep_model": bad,
+                    "quick_model": "qwen2.5:14b",
+                    "dry_run": False,
+                    "tickers": ["NVDA"],
+                },
+                csv_path=None, output_dir=tmp_path,
+            )
+
+
+# ---------------------------------------------------------------------------
+# HTTP routes for cancel and ollama models
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestHttpCancelAndOllama:
+    def _serve(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        # Don't actually launch real subprocesses on submit
+        monkeypatch.setattr(web_app, "submit_job", web_app.register_job)
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        return srv, thread, host, port
+
+    def test_cancel_queued_job_via_http(self, tmp_path, monkeypatch):
+        srv, thread, host, port = self._serve(tmp_path, monkeypatch)
+        try:
+            from urllib.request import urlopen, Request
+            payload = urlencode({
+                "mode": "multi",
+                "depth": "lite",
+                "provider": "ollama",
+                "trade_date": "2026-05-01",
+                "deep_model": "qwen2.5:14b",
+                "quick_model": "qwen2.5:14b",
+                "tickers": "NVDA",
+            }).encode()
+            req = Request(
+                f"http://{host}:{port}/api/jobs", data=payload,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urlopen(req) as resp:
+                jid = json.loads(resp.read())["job_id"]
+            # Cancel
+            req2 = Request(
+                f"http://{host}:{port}/api/jobs/{jid}/cancel",
+                method="POST", data=b"",
+            )
+            with urlopen(req2) as resp:
+                body = json.loads(resp.read())
+            assert body["job_id"] == jid
+            assert body["cancelled"] is True
+            assert body["status"] == "cancelled"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_cancel_unknown_job_404(self, tmp_path, monkeypatch):
+        srv, thread, host, port = self._serve(tmp_path, monkeypatch)
+        try:
+            from urllib.request import urlopen, Request
+            from urllib.error import HTTPError
+            req = Request(
+                f"http://{host}:{port}/api/jobs/deadbeef/cancel",
+                method="POST", data=b"",
+            )
+            try:
+                urlopen(req)
+                pytest.fail("expected HTTP error")
+            except HTTPError as exc:
+                assert exc.code == 404
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_cancel_finished_job_returns_409(self, tmp_path, monkeypatch):
+        srv, thread, host, port = self._serve(tmp_path, monkeypatch)
+        try:
+            from urllib.request import urlopen, Request
+            from urllib.error import HTTPError
+
+            # Build & manually mark a job as succeeded.
+            job = web_app.Job(
+                cmd=["echo"], mode="single", tickers=["NVDA"],
+                output_dir=tmp_path, csv_path=None,
+            )
+            job.status = "succeeded"
+            web_app.register_job(job)
+
+            req = Request(
+                f"http://{host}:{port}/api/jobs/{job.id}/cancel",
+                method="POST", data=b"",
+            )
+            try:
+                urlopen(req)
+                pytest.fail("expected 409")
+            except HTTPError as exc:
+                assert exc.code == 409
+                body = json.loads(exc.read())
+                assert body["cancelled"] is False
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_ollama_models_endpoint(self, tmp_path, monkeypatch):
+        srv, thread, host, port = self._serve(tmp_path, monkeypatch)
+        # Stub list_ollama_models so we don't hit a real daemon.
+        monkeypatch.setattr(web_app, "list_ollama_models",
+                            lambda **_: {"ok": True, "host": "127.0.0.1",
+                                         "port": 11434, "models": [
+                                             {"name": "qwen2.5:14b", "size": 1}],
+                                         "error": None})
+        try:
+            from urllib.request import urlopen
+            with urlopen(f"http://{host}:{port}/api/ollama/models") as resp:
+                data = json.loads(resp.read())
+            assert data["ok"] is True
+            assert any(m["name"] == "qwen2.5:14b" for m in data["models"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Preflight wrapper (mocked subprocess)
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.unit
 class TestPreflightWrapper:
     def test_returns_parsed_json(self):
