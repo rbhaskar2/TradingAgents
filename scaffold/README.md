@@ -467,11 +467,27 @@ No new Python dependencies — it runs on the standard library
 - Form for one-shot runs: enter tickers, upload a positions CSV, pick
   mode (single / multi / portfolio / retirement), depth, provider
   (default `ollama`), trade date (default `2026-05-01`).
+- **Model picker**: deep / quick model fields auto-suggest the models
+  installed on your local Ollama daemon (queried via the JSON endpoint
+  `GET /api/ollama/models`). If Ollama is unreachable, the fields fall
+  back to plain text input — type any model name. Defaults are
+  `qwen2.5:14b`. Names are validated against a strict
+  `[A-Za-z0-9_.:/-]{1,96}` pattern before being passed as
+  `--deep-model` / `--quick-model` to `run_one_go.py`.
 - Submits jobs in a background thread via `subprocess`. The agent code
   itself is never duplicated — every job shells out to
   `python scaffold/run_one_go.py …`.
-- Job table with status (queued / running / succeeded / failed),
-  the exact command, start/end times, and a tail of the log.
+- Job table with status (queued / running / succeeded / failed /
+  cancelled), the exact command, start/end times, and a tail of the
+  log. Each queued or running job has a **Cancel** button:
+  - **Queued** → marked `cancelled` immediately; the subprocess is
+    never spawned.
+  - **Running** → the subprocess (and its process group on POSIX) is
+    sent `SIGTERM`, then `SIGKILL` after 5 s if it has not exited.
+    Status flips to `cancelled` once the read loop drains.
+  - Cancellation is thread-safe (per-job lock) and idempotent. Jobs
+    that have already finished cannot be cancelled — the API returns
+    HTTP 409 and the UI hides the button.
 - Reports panel that lists the latest `*.md` / `*.json` / `*.docx`
   files under `scaffold/runs/`. Markdown reports render in the browser;
   JSON / DOCX are downloadable.
@@ -529,6 +545,8 @@ make ui                                  # opens local UI at :8765
 | `portfolio mode requires a CSV upload` | Switch the *Mode* dropdown to *portfolio* and select an actual `.csv`. |
 | Reports panel empty | Nothing has been written under `scaffold/runs/` yet. Click *Refresh* after a job succeeds, or run a `--dry-run` first. |
 | Browser shows `loopback only` | A non-loopback peer hit the server. Check the URL — must be `http://127.0.0.1:<port>`. |
+| Model dropdown is empty / shows "Ollama unreachable" | `ollama serve` is not running, or the daemon is on a non-default host. The deep / quick model fields still accept free-form text — just type the model name. |
+| Cancel button does nothing | The job already finished — the API replies with HTTP 409 and the button disappears on the next refresh. For running jobs, there is a 5 s grace period before `SIGKILL`. |
 
 ## Maintenance, backup, and cleanup
 
