@@ -37,7 +37,8 @@ UI_HOST ?= 127.0.0.1
 
 .PHONY: help setup test quote single multi portfolio retirement \
 	single-dry multi-dry portfolio-dry retirement-dry \
-	preflight preflight-net preflight-smoke ui
+	preflight preflight-net preflight-smoke ui \
+	status clean-runs clean-uploads clean-all secret-scan
 
 help:
 	@echo "Targets:"
@@ -53,6 +54,11 @@ help:
 	@echo "  retirement     Run retirement preset"
 	@echo "  ui             Launch local browser UI (loopback only)"
 	@echo "  *-dry          Same as above but pass --dry-run"
+	@echo "  status         Repo + runs/uploads disk usage and counts"
+	@echo "  clean-runs     Remove scaffold/runs/* (keep the directory)"
+	@echo "  clean-uploads  Remove scaffold/uploads/* (keep the directory)"
+	@echo "  clean-all      clean-runs + clean-uploads"
+	@echo "  secret-scan    grep staged diff for likely secrets before commit"
 
 preflight:
 	$(ONEGO) preflight
@@ -100,3 +106,46 @@ retirement-dry:
 
 ui:
 	$(ONEGO) ui --host $(UI_HOST) --port $(UI_PORT) --default-trade-date $(TRADE_DATE)
+
+# ----- maintenance helpers ---------------------------------------------------
+# `status` prints a quick health snapshot: branch, dirty files, runs/uploads
+# disk usage, and report counts. Safe to run any time.
+status:
+	@echo "branch:    $$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo not-a-git-repo)"
+	@echo "head:      $$(git log -1 --pretty=format:'%h %s' 2>/dev/null || echo n/a)"
+	@echo "dirty:     $$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ') file(s)"
+	@echo "runs dir:  $$(du -sh scaffold/runs 2>/dev/null | cut -f1 || echo missing) ($$(find scaffold/runs -type f 2>/dev/null | wc -l | tr -d ' ') file(s))"
+	@echo "uploads:   $$(du -sh scaffold/uploads 2>/dev/null | cut -f1 || echo missing) ($$(find scaffold/uploads -type f 2>/dev/null | wc -l | tr -d ' ') file(s))"
+	@echo "env file:  $$( [ -f .env ] && echo present || echo missing )"
+
+# Remove generated reports / logs but keep the directory so the web UI's
+# uploads/runs paths still exist on next launch.
+clean-runs:
+	@if [ -d scaffold/runs ]; then \
+		find scaffold/runs -mindepth 1 -delete; \
+		echo "[clean] scaffold/runs emptied"; \
+	else \
+		echo "[clean] scaffold/runs missing — nothing to do"; \
+	fi
+
+clean-uploads:
+	@if [ -d scaffold/uploads ]; then \
+		find scaffold/uploads -mindepth 1 -delete; \
+		echo "[clean] scaffold/uploads emptied"; \
+	else \
+		echo "[clean] scaffold/uploads missing — nothing to do"; \
+	fi
+
+clean-all: clean-runs clean-uploads
+
+# Best-effort scan of the *staged* diff for things that look like secrets.
+# Exits 1 if anything matches so you can wire it into pre-commit if you want.
+secret-scan:
+	@out=$$(git diff --cached | grep -iE '(api[_-]?key|secret|token|password)\s*[=:]\s*["'\'']?[A-Za-z0-9_\-]{12,}' || true); \
+	if [ -n "$$out" ]; then \
+		echo "[secret-scan] possible secret in staged diff:"; \
+		echo "$$out"; \
+		exit 1; \
+	else \
+		echo "[secret-scan] no obvious secrets in staged diff"; \
+	fi
