@@ -220,3 +220,37 @@ __marimo__/
 
 # Scaffold per-run outputs (gitignored — see scaffold/README.md).
 scaffold/runs/
+
+# Local web UI uploads (positions CSVs may contain private portfolio data)
+scaffold/uploads/
+
+# Local web UI / preflight log files (already covered via scaffold/runs/, but
+# named explicitly so a misconfigured runs path can't accidentally leak logs).
+scaffold/runs/_web_logs/
+*.log
+logs/
+
+# Per-run temp YAML configs left by scaffold/run_one_go.py if it crashes
+onego_*.yaml
+
+# Real environment / secret files. Only the *.example variants are tracked.
+.env
+.env.local
+.env.enterprise
+.env.*.local
+*.pem
+*.key
+secrets/
+credentials.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# AI assistant context files (per-machine)
+CLAUDE.md
+AGENTS.md
+.claude/

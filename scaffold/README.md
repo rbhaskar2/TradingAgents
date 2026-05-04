@@ -530,6 +530,67 @@ make ui                                  # opens local UI at :8765
 | Reports panel empty | Nothing has been written under `scaffold/runs/` yet. Click *Refresh* after a job succeeds, or run a `--dry-run` first. |
 | Browser shows `loopback only` | A non-loopback peer hit the server. Check the URL — must be `http://127.0.0.1:<port>`. |
 
+## Maintenance, backup, and cleanup
+
+The scaffold writes to two directories the user owns:
+
+- `scaffold/runs/` — JSON, Markdown, and DOCX reports per run.
+- `scaffold/uploads/` — positions CSVs uploaded via the local web UI.
+
+Both are gitignored (see `.gitignore` and `SECURITY.md` at the repo
+root). They can grow without bound if you run many tickers, so a few
+helper targets exist:
+
+```bash
+make status                              # branch, dirty files, runs/uploads usage
+make clean-runs                          # empty scaffold/runs/
+make clean-uploads                       # empty scaffold/uploads/
+make clean-all                           # both
+make secret-scan                         # grep staged diff for likely secrets
+```
+
+### Daily usage (local Mac)
+
+```bash
+ollama serve &                           # if not already running
+cd ~/path/to/TradingAgents
+git pull --ff-only
+
+make preflight                           # offline health check
+make preflight-net                       # adds Ollama + yfinance probes
+
+make ui                                  # browser UI at :8765
+# or:
+make single TICKER=NVDA
+make portfolio CSV=~/Downloads/positions.csv
+```
+
+### Backup tips
+
+- Back up `scaffold/runs/` separately if you want to keep historical
+  reports — git intentionally does **not** track it.
+- Never back up `.env` to a cloud service in plaintext. Use a password
+  manager or your OS keychain instead.
+- `tests/fixtures/sample_positions.csv` is synthetic; do not replace
+  it with your real holdings.
+
+### Troubleshooting commands
+
+```bash
+# Is the UI running on the expected port?
+lsof -nP -iTCP:8765 -sTCP:LISTEN
+
+# Find the largest report files (e.g. before pruning).
+du -ah scaffold/runs | sort -h | tail -20
+
+# Confirm .env is not tracked or staged before pushing.
+git ls-files .env || echo "ok — .env not tracked"
+git status -- .env
+
+# Smoke-test the web app's argv builder without starting the server.
+python -m pytest tests/test_scaffold_web_app.py -q
+```
+
 ## Caveats
 
 - A real run calls the LLM provider many times (analysts + debate +
