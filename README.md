@@ -67,26 +67,34 @@ read-only** (no order placement, ever).
 python scaffold/run_one_go.py setup
 # or: make setup
 
-# 2. Smoke-test the scaffold offline (no LLM, no network)
+# 2. Pre-flight health check (deps, env, Ollama, yfinance, etc.)
+python scaffold/run_one_go.py preflight                # offline
+python scaffold/run_one_go.py preflight --check-network # +Ollama+yfinance
+python scaffold/run_one_go.py preflight --smoke        # +dry-run smoke
+# or: make preflight | make preflight-net | make preflight-smoke
+# Add --json for machine-readable output, --strict to fail on warnings.
+# API key values are never printed; only whether each key is set.
+
+# 3. Smoke-test the scaffold offline (no LLM, no network)
 make test
 
-# 3. Live Alpaca quote(s) — needs ALPACA_API_KEY / ALPACA_SECRET_KEY in .env
+# 4. Live Alpaca quote(s) — needs ALPACA_API_KEY / ALPACA_SECRET_KEY in .env
 python scaffold/run_one_go.py quote UNH NVDA AAPL
 # or: make quote TICKERS="UNH NVDA AAPL"
 
-# 4. Single-ticker report (synthesizes config from flags)
+# 5. Single-ticker report (synthesizes config from flags)
 python scaffold/run_one_go.py single NVDA --depth lite
 # or: make single TICKER=NVDA
 
-# 5. Multi-ticker batch with all 7 custom-agent roles enabled
+# 6. Multi-ticker batch with all 7 custom-agent roles enabled
 python scaffold/run_one_go.py multi AAPL MSFT GOOGL --depth deep
 # or: make multi TICKERS="AAPL MSFT GOOGL" DEPTH=deep
 
-# 6. Portfolio CSV → per-ticker reports → bundled Word doc
+# 7. Portfolio CSV → per-ticker reports → bundled Word doc
 python scaffold/run_one_go.py portfolio --csv ~/Downloads/positions.csv
 # or: make portfolio CSV=~/Downloads/positions.csv
 
-# 7. Curated retirement-fund preset (VTI/VXUS/BND/VOO/QQQ/SCHD/VNQ)
+# 8. Curated retirement-fund preset (VTI/VXUS/BND/VOO/QQQ/SCHD/VNQ)
 python scaffold/run_one_go.py retirement
 # or: make retirement
 ```

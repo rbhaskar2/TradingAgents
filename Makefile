@@ -33,11 +33,15 @@ COMMON_FLAGS := \
 	--quick-model $(MODEL)
 
 .PHONY: help setup test quote single multi portfolio retirement \
-	single-dry multi-dry portfolio-dry retirement-dry
+	single-dry multi-dry portfolio-dry retirement-dry \
+	preflight preflight-net preflight-smoke
 
 help:
 	@echo "Targets:"
 	@echo "  setup          Print macOS setup checklist"
+	@echo "  preflight      Local app health check (offline)"
+	@echo "  preflight-net  Same, plus probe Ollama + yfinance"
+	@echo "  preflight-smoke Same as preflight-net, plus dry-run smoke"
 	@echo "  test           Run scaffold unit tests (offline)"
 	@echo "  quote          Live Alpaca quote      (TICKERS=...)"
 	@echo "  single         Single-ticker report   (TICKER=...)"
@@ -45,6 +49,15 @@ help:
 	@echo "  portfolio      Positions CSV → Word   (CSV=...)"
 	@echo "  retirement     Run retirement preset"
 	@echo "  *-dry          Same as above but pass --dry-run"
+
+preflight:
+	$(ONEGO) preflight
+
+preflight-net:
+	$(ONEGO) preflight --check-network
+
+preflight-smoke:
+	$(ONEGO) preflight --check-network --smoke
 
 setup:
 	$(ONEGO) setup
