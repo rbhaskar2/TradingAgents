@@ -289,6 +289,26 @@ def cmd_retirement(args: argparse.Namespace) -> int:
     return _run_with_yaml(cfg, args.dry_run)
 
 
+def cmd_preflight(args: argparse.Namespace) -> int:
+    # Delegate to scaffold/preflight.py via its argv-style main() so
+    # behaviour, exit codes, and JSON shape match the standalone CLI.
+    sys.path.insert(0, str(SCAFFOLD))
+    import preflight  # type: ignore[import-not-found]
+
+    forwarded: list[str] = []
+    if args.json:
+        forwarded.append("--json")
+    if args.no_color:
+        forwarded.append("--no-color")
+    if args.check_network:
+        forwarded.append("--check-network")
+    if args.smoke:
+        forwarded.append("--smoke")
+    if args.strict:
+        forwarded.append("--strict")
+    return preflight.main(forwarded)
+
+
 def cmd_test(_: argparse.Namespace) -> int:
     target = [
         "tests/test_scaffold_custom_agents.py",
@@ -341,6 +361,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
+    p_pre = sub.add_parser(
+        "preflight",
+        help="Pre-flight health check (deps, env, Ollama, yfinance, etc.).",
+    )
+    p_pre.add_argument("--json", action="store_true",
+                       help="Emit JSON instead of the status board.")
+    p_pre.add_argument("--no-color", action="store_true",
+                       help="Disable ANSI colours.")
+    p_pre.add_argument("--check-network", action="store_true",
+                       help="Probe Ollama and yfinance over the network.")
+    p_pre.add_argument("--smoke", action="store_true",
+                       help="Run a one-go single --dry-run smoke test.")
+    p_pre.add_argument("--strict", action="store_true",
+                       help="Treat warnings as failures for exit code.")
+
     return p
 
 
@@ -354,6 +389,7 @@ def main(argv: list[str] | None = None) -> int:
         "portfolio": cmd_portfolio,
         "retirement": cmd_retirement,
         "test": cmd_test,
+        "preflight": cmd_preflight,
     }
     handler = handlers.get(args.command)
     if handler is None:
