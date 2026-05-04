@@ -19,6 +19,8 @@ library easy to run from a YAML config and saves a JSON summary per run.
   `DEFAULT_CONFIG`, instantiates `TradingAgentsGraph`, and runs
   `.propagate()` for each ticker.
 - `runs/` — JSON output per run (gitignored).
+- `web_app.py` — a loopback-only browser UI that wraps `run_one_go.py`
+  for one-click runs (see [Local web UI](#local-web-ui-scaffoldweb_apppy)).
 
 The scaffold does **not** wrap the interactive CLI; for that, use the
 upstream command directly (`tradingagents` or `python -m cli.main`).
@@ -453,6 +455,80 @@ python scaffold/portfolio_to_docx.py \
 > which never places orders. The Alpaca integration shipped with this
 > scaffold is read-only by construction. Treat the resulting `.docx`
 > as a research artifact, not a recommendation.
+
+## Local web UI (`scaffold/web_app.py`)
+
+A loopback-only browser front-end for the same `run_one_go.py` CLI.
+No new Python dependencies — it runs on the standard library
+`http.server`.
+
+### What it does
+
+- Form for one-shot runs: enter tickers, upload a positions CSV, pick
+  mode (single / multi / portfolio / retirement), depth, provider
+  (default `ollama`), trade date (default `2026-05-01`).
+- Submits jobs in a background thread via `subprocess`. The agent code
+  itself is never duplicated — every job shells out to
+  `python scaffold/run_one_go.py …`.
+- Job table with status (queued / running / succeeded / failed),
+  the exact command, start/end times, and a tail of the log.
+- Reports panel that lists the latest `*.md` / `*.json` / `*.docx`
+  files under `scaffold/runs/`. Markdown reports render in the browser;
+  JSON / DOCX are downloadable.
+- Preflight panel that calls `scaffold/preflight.py --json` on demand,
+  optionally with `--check-network`.
+
+### Safety
+
+- Binds **only** to `127.0.0.1` by default. The bind helper rejects any
+  non-loopback host, and incoming connections from non-loopback peers
+  are refused.
+- Never displays environment-variable values — preflight only reports
+  whether keys are *set*.
+- Validates every ticker against the same path-traversal-safe pattern
+  used by `tradingagents.dataflows.utils.safe_ticker_component`.
+- Uploaded CSVs are written to `scaffold/uploads/<UTC>_<safe-name>.csv`
+  (filenames are sanitized to `[A-Za-z0-9._-]` and capped at 64 chars,
+  body capped at 5 MB). Anything else is rejected.
+- Inherits the underlying CLI's hard rule: order placement stays off.
+
+### Run it
+
+```bash
+# From the repo root, with deps installed:
+make ui                                  # http://127.0.0.1:8765
+# or:
+python scaffold/run_one_go.py ui         # same thing
+python scaffold/run_one_go.py ui --port 9000 --default-trade-date 2026-05-01
+python scaffold/web_app.py               # equivalent
+```
+
+Then open <http://127.0.0.1:8765> in any browser. Stop with Ctrl-C.
+
+### macOS install / run quick reference
+
+```bash
+# Install Python + Ollama once.
+brew install python uv ollama
+ollama pull qwen2.5:14b
+ollama serve &                           # leave running in a separate terminal
+
+# From the repo root:
+uv sync                                  # or: pip install -e .
+make preflight                           # offline health check
+make ui                                  # opens local UI at :8765
+```
+
+### Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---------|-------------------|
+| `refusing to bind 0.0.0.0` | The UI is loopback-only by design. Use `--host 127.0.0.1` (the default). If you really need remote access, tunnel via `ssh -L`. |
+| `Address already in use` | Another process owns port `8765`. Pass `--port 9000` (or `UI_PORT=9000 make ui`). |
+| Jobs stuck in `running` forever | `run_one_go.py` is waiting on the LLM. Make sure Ollama is running (`ollama serve`) and the model is pulled (`ollama pull qwen2.5:14b`). |
+| `portfolio mode requires a CSV upload` | Switch the *Mode* dropdown to *portfolio* and select an actual `.csv`. |
+| Reports panel empty | Nothing has been written under `scaffold/runs/` yet. Click *Refresh* after a job succeeds, or run a `--dry-run` first. |
+| Browser shows `loopback only` | A non-loopback peer hit the server. Check the URL — must be `http://127.0.0.1:<port>`. |
 
 ## Caveats
 

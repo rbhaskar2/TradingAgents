@@ -11,6 +11,7 @@ Subcommands:
   multi       Run the full agent graph for several tickers.
   portfolio   Read a Fidelity-like positions CSV and emit a Word doc.
   retirement  Run a curated retirement-fund ticker list as a multi run.
+  ui          Launch the local browser UI (loopback only).
   test        Run the scaffold unit tests (offline, no LLM, no network).
 
 All subcommands accept ``--dry-run`` (where applicable) and synthesize a
@@ -309,6 +310,20 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     return preflight.main(forwarded)
 
 
+def cmd_ui(args: argparse.Namespace) -> int:
+    # Delegate to scaffold/web_app.py via its argv-style main() so the
+    # bind/security checks live in one place.
+    sys.path.insert(0, str(SCAFFOLD))
+    import web_app  # type: ignore[import-not-found]
+
+    forwarded = [
+        "--host", args.host,
+        "--port", str(args.port),
+        "--default-trade-date", args.default_trade_date,
+    ]
+    return web_app.main(forwarded)
+
+
 def cmd_test(_: argparse.Namespace) -> int:
     target = [
         "tests/test_scaffold_custom_agents.py",
@@ -361,6 +376,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
+    p_ui = sub.add_parser(
+        "ui",
+        help="Launch the local browser UI (loopback only — no order placement).",
+    )
+    p_ui.add_argument("--host", default="127.0.0.1",
+                      help="Host to bind. Must be a loopback address.")
+    p_ui.add_argument("--port", type=int, default=8765,
+                      help="Port to bind. Default: 8765.")
+    p_ui.add_argument("--default-trade-date", default="2026-05-01",
+                      help="Pre-fill the trade-date field.")
+
     p_pre = sub.add_parser(
         "preflight",
         help="Pre-flight health check (deps, env, Ollama, yfinance, etc.).",
@@ -390,6 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         "retirement": cmd_retirement,
         "test": cmd_test,
         "preflight": cmd_preflight,
+        "ui": cmd_ui,
     }
     handler = handlers.get(args.command)
     if handler is None:

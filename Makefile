@@ -32,9 +32,12 @@ COMMON_FLAGS := \
 	--deep-model $(MODEL) \
 	--quick-model $(MODEL)
 
+UI_PORT ?= 8765
+UI_HOST ?= 127.0.0.1
+
 .PHONY: help setup test quote single multi portfolio retirement \
 	single-dry multi-dry portfolio-dry retirement-dry \
-	preflight preflight-net preflight-smoke
+	preflight preflight-net preflight-smoke ui
 
 help:
 	@echo "Targets:"
@@ -48,6 +51,7 @@ help:
 	@echo "  multi          Multi-ticker report    (TICKERS=...)"
 	@echo "  portfolio      Positions CSV → Word   (CSV=...)"
 	@echo "  retirement     Run retirement preset"
+	@echo "  ui             Launch local browser UI (loopback only)"
 	@echo "  *-dry          Same as above but pass --dry-run"
 
 preflight:
@@ -93,3 +97,6 @@ portfolio-dry:
 
 retirement-dry:
 	$(ONEGO) retirement $(COMMON_FLAGS) --dry-run
+
+ui:
+	$(ONEGO) ui --host $(UI_HOST) --port $(UI_PORT) --default-trade-date $(TRADE_DATE)
