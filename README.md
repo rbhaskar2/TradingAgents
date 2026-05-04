@@ -54,6 +54,61 @@
 
 </div>
 
+## One-go commands (macOS / Linux)
+
+The `unified-one-go-app` branch ships a single entry point,
+`scaffold/run_one_go.py`, and a top-level `Makefile`, so the whole
+program is runnable with one command. Defaults: **Ollama** as the LLM
+provider (no API key needed), **yfinance** as the data source, **Alpaca
+read-only** (no order placement, ever).
+
+```bash
+# 1. Setup checklist (Python, uv, Ollama, optional API keys)
+python scaffold/run_one_go.py setup
+# or: make setup
+
+# 2. Smoke-test the scaffold offline (no LLM, no network)
+make test
+
+# 3. Live Alpaca quote(s) — needs ALPACA_API_KEY / ALPACA_SECRET_KEY in .env
+python scaffold/run_one_go.py quote UNH NVDA AAPL
+# or: make quote TICKERS="UNH NVDA AAPL"
+
+# 4. Single-ticker report (synthesizes config from flags)
+python scaffold/run_one_go.py single NVDA --depth lite
+# or: make single TICKER=NVDA
+
+# 5. Multi-ticker batch with all 7 custom-agent roles enabled
+python scaffold/run_one_go.py multi AAPL MSFT GOOGL --depth deep
+# or: make multi TICKERS="AAPL MSFT GOOGL" DEPTH=deep
+
+# 6. Portfolio CSV → per-ticker reports → bundled Word doc
+python scaffold/run_one_go.py portfolio --csv ~/Downloads/positions.csv
+# or: make portfolio CSV=~/Downloads/positions.csv
+
+# 7. Curated retirement-fund preset (VTI/VXUS/BND/VOO/QQQ/SCHD/VNQ)
+python scaffold/run_one_go.py retirement
+# or: make retirement
+```
+
+Add `--dry-run` (or use the `*-dry` Make targets) to validate config
+and library imports without calling the LLM. See the per-subcommand
+help with `python scaffold/run_one_go.py <command> --help`.
+
+Custom-agent depth levels:
+- `off`   — built-in 4 analysts only (market / social / news / fundamentals).
+- `lite`  — adds `valuation` + `simulation` (default).
+- `deep`  — adds `options`, `macro`, `valuation`, `congress_trading`,
+            `whale_activity`, `insider_trading`, `simulation`.
+
+Provider/model overrides (any subcommand): `--provider openai
+--deep-model gpt-5.4-mini --quick-model gpt-5.4-mini`. Credentials are
+loaded from `.env` at the repo root. **No automatic order placement;
+Alpaca is read-only. Educational use only — not financial advice.**
+
+For the full scaffold reference (config schema, custom agents,
+simulation knobs, Alpaca details), see [`scaffold/README.md`](scaffold/README.md).
+
 ## TradingAgents Framework
 
 TradingAgents is a multi-agent trading framework that mirrors the dynamics of real-world trading firms. By deploying specialized LLM-powered agents: from fundamental analysts, sentiment experts, and technical analysts, to trader, risk management team, the platform collaboratively evaluates market conditions and informs trading decisions. Moreover, these agents engage in dynamic discussions to pinpoint the optimal strategy.
