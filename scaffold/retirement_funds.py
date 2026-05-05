@@ -1023,8 +1023,24 @@ def run_cli(
     stem = _safe_stem(csv_path.name)
     md_path = output_dir / f"retirement_fund_analyzer_{stem}_{stamp}.md"
     json_path = output_dir / f"retirement_fund_analyzer_{stem}_{stamp}.json"
-    md_path.write_text(render_markdown(result, title=title), encoding="utf-8")
-    json_path.write_text(render_json(result), encoding="utf-8")
+    md_text = render_markdown(result, title=title)
+    json_text = render_json(result)
+    # Apply the language guard. The retirement-fund analyzer is fully
+    # deterministic and never produces non-English output itself, but
+    # user-supplied fund names occasionally contain CJK characters; the
+    # guard surfaces them clearly instead of silently passing through.
+    try:
+        from language_guard import GuardConfig, apply_guard
+
+        guard_cfg = GuardConfig.from_env_and_yaml({})
+        md_text, _ = apply_guard(md_text, guard_cfg, label=f"{md_path.name}")
+        json_text, _ = apply_guard(json_text, guard_cfg, label=f"{json_path.name}")
+    except Exception:
+        # Defensive: never let a guard import / runtime issue tank the
+        # deterministic analyzer.
+        pass
+    md_path.write_text(md_text, encoding="utf-8")
+    json_path.write_text(json_text, encoding="utf-8")
 
     docx_path: Path | None = None
     if docx:

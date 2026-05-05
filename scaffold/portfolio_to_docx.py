@@ -516,6 +516,19 @@ def render_docx(
             msg += f"\nFallback combined Markdown written to: {fallback_md_path}"
         raise PandocMissingError(msg)
     docx_path.parent.mkdir(parents=True, exist_ok=True)
+    # Apply the language guard before pandoc consumes the combined
+    # Markdown so any Chinese fragment from upstream agents is either
+    # translated or clearly flagged in the resulting Word document.
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+        from language_guard import GuardConfig, apply_guard
+
+        guard_cfg = GuardConfig.from_env_and_yaml({})
+        combined_md, _ = apply_guard(combined_md, guard_cfg, label=docx_path.name)
+    except Exception:
+        pass
     # Write the combined Markdown to a sibling temp file so pandoc can
     # read it. Using a real file (not stdin) makes the failure mode
     # easy to debug and lets the user inspect the source after the fact.

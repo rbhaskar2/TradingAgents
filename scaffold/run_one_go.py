@@ -57,6 +57,8 @@ def _build_yaml(
     use_alpaca_data: bool,
     debug: bool,
     trading_decision: dict | None = None,
+    language: str = "English",
+    language_guard_mode: str = "warn",
 ) -> dict:
     """Synthesize a YAML config dict from CLI flags."""
     cfg: dict = {
@@ -80,7 +82,8 @@ def _build_yaml(
             "news_data": "yfinance",
         },
         "checkpoint_enabled": False,
-        "output_language": "English",
+        "output_language": language,
+        "language_guard": {"mode": language_guard_mode},
         "custom_agents": {"enabled": custom_roles},
     }
     if trading_decision:
@@ -182,6 +185,17 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
                    help="Min reward/risk ratio to qualify as Trade candidate. Default 1.5.")
     p.add_argument("--follow-up-days", type=int, default=None,
                    help="Days until follow-up review on the plan. Default 7.")
+    # English-only language guard. ``warn`` is the safe default — non-English
+    # output is flagged in-line but the run still completes. ``translate``
+    # routes Chinese passages through the configured Ollama model.
+    p.add_argument("--language", default="English",
+                   help="Output language for agent reports. Default: English.")
+    p.add_argument("--language-guard", default="warn",
+                   choices=("off", "warn", "flag", "translate", "fail"),
+                   help="How to handle Chinese / non-English output: off (no "
+                        "guard), warn (default — log + append warning block), "
+                        "flag (silent warning block), translate (Ollama "
+                        "translation back to English), fail (abort the run).")
 
 
 def _run_with_yaml(cfg: dict, dry_run: bool) -> int:
@@ -240,6 +254,8 @@ def cmd_single(args: argparse.Namespace) -> int:
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
         trading_decision=_trading_decision_block_from_args(args),
+        language=getattr(args, "language", "English"),
+        language_guard_mode=getattr(args, "language_guard", "warn"),
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -261,6 +277,8 @@ def cmd_multi(args: argparse.Namespace) -> int:
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
         trading_decision=_trading_decision_block_from_args(args),
+        language=getattr(args, "language", "English"),
+        language_guard_mode=getattr(args, "language_guard", "warn"),
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -278,6 +296,8 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
         trading_decision=_trading_decision_block_from_args(args),
+        language=getattr(args, "language", "English"),
+        language_guard_mode=getattr(args, "language_guard", "warn"),
     )
     base_yaml = _write_temp_config(cfg)
     try:
@@ -326,6 +346,8 @@ def cmd_retirement(args: argparse.Namespace) -> int:
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
         trading_decision=_trading_decision_block_from_args(args),
+        language=getattr(args, "language", "English"),
+        language_guard_mode=getattr(args, "language_guard", "warn"),
     )
     return _run_with_yaml(cfg, args.dry_run)
 

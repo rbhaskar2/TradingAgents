@@ -707,7 +707,13 @@ def _shared_system_prompt(role_label: str) -> str:
         "label any forward-looking statements as views, not predictions. "
         "You never give a buy/sell/hold recommendation; that decision sits "
         "with the trader and risk team. End with a one-line educational "
-        "caveat."
+        "caveat.\n\n"
+        "LANGUAGE POLICY: All analysis, headings, recommendations, "
+        "reasoning, and final proposals MUST be written in English only. "
+        "Do not include any Chinese, Japanese, Korean, or other non-English "
+        "characters in the report. If you would like to cite a non-English "
+        "source, translate the relevant passage to English in-line and "
+        "keep only the English translation in the final output."
     )
 
 
