@@ -45,6 +45,12 @@ from custom_agents import (  # noqa: E402  (import-after-sys.path tweak)
     CUSTOM_ROLE_REGISTRY,
     run_custom_agents,
 )
+from trading_decision import (  # noqa: E402
+    DecisionConfig,
+    build_trade_plan,
+    render_markdown_card,
+    write_trade_plan,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -65,6 +71,9 @@ class RunSpec:
     # Simulation-only knobs (horizons, MC path count, vol source, ...).
     # Empty dict → fall back to SIMULATION_DEFAULTS in custom_agents.py.
     simulation_config: dict[str, Any]
+    # Trading-decision layer toggle + thresholds. None = use defaults.
+    trading_decision_enabled: bool
+    trading_decision_config: DecisionConfig
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -135,6 +144,16 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         )
         sim_block = {}
 
+    td_block = yaml_cfg.get("trading_decision") or {}
+    if not isinstance(td_block, dict):
+        sys.stderr.write(
+            f"[scaffold] trading_decision must be a mapping; "
+            f"got {type(td_block).__name__}. Ignoring.\n"
+        )
+        td_block = {}
+    td_enabled = bool(td_block.get("enabled", True))
+    td_cfg = DecisionConfig.from_yaml_block(td_block)
+
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
         trade_date=str(run.get("trade_date", "2024-05-10")),
@@ -146,6 +165,8 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         custom_agents=custom_enabled,
         custom_agents_providers=custom_providers,
         simulation_config=dict(sim_block),
+        trading_decision_enabled=td_enabled,
+        trading_decision_config=td_cfg,
     )
     return cfg, spec
 
@@ -477,6 +498,9 @@ def _render_markdown(
     lines.append("")
 
     section_titles = {
+        # Render the trade-plan card up top so a reader sees the
+        # actionable summary before scrolling through analyst prose.
+        "trading_decision_card": None,  # special-cased below: card is its own H2
         "market_report": "Market analyst report",
         "sentiment_report": "Social sentiment report",
         "news_report": "News report",
@@ -494,6 +518,11 @@ def _render_markdown(
     })
     for key, title in section_titles.items():
         if key in reports and isinstance(reports[key], str) and reports[key].strip():
+            if title is None:
+                # Card already includes its own ``## Trade Plan — ...`` header.
+                lines.append(reports[key].strip())
+                lines.append("")
+                continue
             lines.append(f"## {title}")
             lines.append("")
             lines.append(reports[key].strip())
@@ -550,6 +579,10 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 "custom_agents_providers": spec.custom_agents_providers,
                 "simulation_config": spec.simulation_config,
                 "data_vendors": cfg["data_vendors"],
+                "trading_decision": {
+                    "enabled": spec.trading_decision_enabled,
+                    "config": spec.trading_decision_config.as_dict(),
+                },
             },
             indent=2,
         ))
@@ -613,6 +646,40 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     file=sys.stderr,
                 )
 
+        # --- Trading Decision Layer (read-only research planner) ---
+        trade_plan: dict[str, Any] | None = None
+        if spec.trading_decision_enabled:
+            try:
+                sim_payload = next(
+                    (r.structured for r in custom_results
+                     if r.role == "simulation" and r.structured is not None),
+                    None,
+                )
+                trade_plan = build_trade_plan(
+                    ticker=ticker,
+                    trade_date=spec.trade_date,
+                    reports=reports,
+                    decision=decision_summary.get("decision"),
+                    final_state=final_state,
+                    simulation=sim_payload,
+                    alpaca=(alpaca_block.get("manifest") if alpaca_block else None),
+                    config=spec.trading_decision_config,
+                )
+                # Embed the compact card into the Markdown report.
+                reports["trading_decision_card"] = render_markdown_card(trade_plan)
+                # Write a sidecar JSON so downstream tools can parse it.
+                td_json = (
+                    spec.output_dir
+                    / f"{ticker}_{spec.trade_date}_{stamp}_trade_plan.json"
+                )
+                write_trade_plan(trade_plan, td_json)
+                print(f"[scaffold] wrote {_display_path(td_json)}")
+            except Exception as exc:  # noqa: BLE001 — never tank a real run
+                print(
+                    f"[scaffold] trading_decision failed for {ticker}: {exc!r}",
+                    file=sys.stderr,
+                )
+
         payload = {
             "ticker": ticker,
             "trade_date": spec.trade_date,
@@ -648,6 +715,8 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 payload["alpaca"]["positions"] = alpaca_block["positions"]
             if "error" in alpaca_block:
                 payload["alpaca"]["error"] = alpaca_block["error"]
+        if trade_plan is not None:
+            payload["trading_decision"] = trade_plan
         with open(out_json, "w") as f:
             json.dump(payload, f, indent=2, default=str)
         print(f"[scaffold] wrote {_display_path(out_json)}")

@@ -1,0 +1,884 @@
+"""Trading Decision Layer — read-only research planner.
+
+Consumes per-ticker run outputs (final_state, agent reports, structured
+decision payloads, optional simulation/Alpaca blocks) and produces a
+structured trade plan as both JSON and a compact Markdown card.
+
+This module never places trades, never talks to a broker, and never
+fabricates historical performance. It runs after the agent graph is
+done and only reads what is already in memory or on disk.
+
+Education / research only — not financial advice.
+
+Conceptual flow
+---------------
+
+    run.py / run_one_go.py / web_app.py
+        │
+        ▼
+    final_state, decision, reports, simulation, alpaca   (already in memory)
+        │
+        ▼
+    build_trade_plan(...)        ← deterministic scoring + risk gates
+        │
+        ├─ render_markdown_card(plan)      → compact card embedded in report
+        └─ json.dumps(plan)                → sidecar JSON for downstream tools
+
+Public API
+----------
+
+    DecisionConfig                  knob bag for thresholds / sizing caps
+    TradePlan                       dict-like result (see ``build_trade_plan``)
+    build_trade_plan(...)           main entry point
+    render_markdown_card(plan)      → Markdown
+    write_trade_plan(plan, path)    → JSON sidecar
+    decision_from_run_payload(...)  convenience wrapper for run.py payloads
+
+Backtest support is intentionally a *placeholder* — the plan carries
+``backtest.status = "not_run"`` and an interface stub. We do not invent
+historical performance.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from dataclasses import asdict, dataclass
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+
+# ---------------------------------------------------------------------------
+# Public labels — exposed so tests and external consumers can import them.
+# ---------------------------------------------------------------------------
+
+SIGNAL_STRONG_BUY = "Strong Buy"
+SIGNAL_BUY = "Buy"
+SIGNAL_WATCHLIST = "Watchlist"
+SIGNAL_HOLD = "Hold"
+SIGNAL_TRIM = "Trim"
+SIGNAL_AVOID = "Avoid"
+
+VALID_SIGNALS = (
+    SIGNAL_STRONG_BUY,
+    SIGNAL_BUY,
+    SIGNAL_WATCHLIST,
+    SIGNAL_HOLD,
+    SIGNAL_TRIM,
+    SIGNAL_AVOID,
+)
+
+STATUS_TRADE = "Trade candidate"
+STATUS_WATCHLIST = "Watchlist"
+STATUS_DO_NOT_TRADE = "Do not trade"
+STATUS_NEEDS_DATA = "Needs data"
+
+# We never place orders. This banner is embedded everywhere so a casual
+# reader of either the JSON or the Markdown can't miss it.
+DISCLAIMER = (
+    "Research only — not financial advice. The Trading Decision Layer "
+    "produces a read-only research plan. No orders are placed; no broker "
+    "is contacted. Validate every input before acting on it."
+)
+
+
+@dataclass
+class DecisionConfig:
+    """Tunable thresholds for the decision layer.
+
+    All defaults bias toward conservative position sizing so a casual
+    user who runs the scaffold without configuring this module gets a
+    safe baseline. Override via YAML ``trading_decision:`` block or the
+    CLI / UI knobs.
+    """
+
+    max_position_pct: float = 3.0           # cap on portfolio %
+    max_risk_per_trade_pct: float = 0.5     # cap on risk per trade %
+    min_reward_risk: float = 1.5            # required R:R for Trade candidate
+    confidence_strong_buy: int = 75
+    confidence_buy: int = 60
+    confidence_watchlist: int = 45
+    follow_up_days: int = 7
+    # Penalty (in confidence points) when bull/bear or risk debate disagree.
+    disagreement_penalty: int = 15
+    # Penalty when data is stale or unavailable.
+    stale_data_penalty: int = 10
+    # Minimum fraction below current price to default the stop level when
+    # the agents didn't specify one. 0.06 = 6% protective stop.
+    default_stop_pct: float = 0.06
+    # Default target = 2x risk → ratio 2.0 unless agents say otherwise.
+    default_target_multiple: float = 2.0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_yaml_block(cls, block: dict[str, Any] | None) -> "DecisionConfig":
+        """Construct from a YAML ``trading_decision:`` block.
+
+        Unknown keys are silently ignored — the caller is responsible for
+        validation; we never want a typo in YAML to crash a real run.
+        """
+        if not block:
+            return cls()
+        kwargs: dict[str, Any] = {}
+        for f in cls.__dataclass_fields__:
+            if f in block and block[f] is not None:
+                kwargs[f] = block[f]
+        return cls(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Helpers — text mining the agent reports
+# ---------------------------------------------------------------------------
+
+# A loose price pattern. We deliberately avoid grabbing every number in
+# the report — only ones that look like dollar prices.
+_PRICE_RE = re.compile(r"\$\s?(\d{1,5}(?:,\d{3})*(?:\.\d+)?)")
+_BUY_RE = re.compile(r"\bbuy\b", re.IGNORECASE)
+_SELL_RE = re.compile(r"\b(sell|short)\b", re.IGNORECASE)
+_HOLD_RE = re.compile(r"\bhold\b", re.IGNORECASE)
+
+
+def _coerce_price(value: Any) -> float | None:
+    """Coerce a value to a positive float. Returns None on failure."""
+    if value is None or value == "":
+        return None
+    try:
+        f = float(str(value).replace(",", "").replace("$", "").strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f <= 0:
+        return None
+    return f
+
+
+def _first_price_in_text(text: str) -> float | None:
+    """Pick the first dollar-quoted price from a report. Best-effort."""
+    if not text:
+        return None
+    m = _PRICE_RE.search(text)
+    if not m:
+        return None
+    return _coerce_price(m.group(1))
+
+
+def _normalize_signal_string(s: Any) -> str:
+    """Map free-form trader/risk-judge language to a canonical signal."""
+    if not isinstance(s, str):
+        return ""
+    text = s.strip().upper()
+    # Direct hits — many agent prompts already emit these labels.
+    direct = {
+        "STRONG BUY": SIGNAL_STRONG_BUY,
+        "BUY": SIGNAL_BUY,
+        "WATCHLIST": SIGNAL_WATCHLIST,
+        "HOLD": SIGNAL_HOLD,
+        "TRIM": SIGNAL_TRIM,
+        "REDUCE": SIGNAL_TRIM,
+        "AVOID": SIGNAL_AVOID,
+        "SELL": SIGNAL_TRIM,
+        "DO NOT TRADE": SIGNAL_AVOID,
+    }
+    for k, v in direct.items():
+        if text == k or text.startswith(k + " ") or text.endswith(" " + k):
+            return v
+    # Free-form: search for the first canonical label inside the text.
+    for k, v in direct.items():
+        if k in text:
+            return v
+    return ""
+
+
+def _extract_decision_signal(decision: Any) -> str:
+    """Pull a canonical signal out of whatever shape `decision` has."""
+    if isinstance(decision, dict):
+        for key in ("signal", "rating", "recommendation", "decision"):
+            v = decision.get(key)
+            sig = _normalize_signal_string(v if isinstance(v, str) else "")
+            if sig:
+                return sig
+        # The structured Trader output sometimes nests under "trade_decision".
+        nested = decision.get("trade_decision") or decision.get("final_trade_decision")
+        if isinstance(nested, str):
+            return _normalize_signal_string(nested)
+    if isinstance(decision, str):
+        return _normalize_signal_string(decision)
+    return ""
+
+
+def _bullets_from_text(text: str, limit: int = 5) -> list[str]:
+    """Pull leading bullets / bolded sentences from a report.
+
+    Markdown-style ``- `` and ``* `` lines and bolded one-liners are the
+    most common rationale shapes in the upstream prompts. We extract up
+    to `limit` of them, trimmed.
+    """
+    if not text:
+        return []
+    out: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith(("- ", "* ", "• ")):
+            out.append(line[2:].strip(" *_`"))
+        elif line.startswith("**") and line.endswith("**") and len(line) > 4:
+            out.append(line.strip("*").strip())
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _agent_agreement(reports: dict[str, Any]) -> tuple[str, list[str]]:
+    """Score bull/bear and risk-team agreement.
+
+    Returns a tuple ``(label, notes)`` where label ∈
+    ``{"agree", "mixed", "disagree", "unknown"}``. Notes is a list of
+    human-readable bullets describing what the debate states said.
+    """
+    notes: list[str] = []
+    agreement_score = 0  # +1 each clearly bullish, -1 each clearly bearish
+    seen = 0
+
+    for state_key in ("investment_debate_state", "risk_debate_state"):
+        state = reports.get(state_key)
+        if not isinstance(state, dict):
+            continue
+        for sub_key, sub_val in state.items():
+            if not isinstance(sub_val, str) or not sub_val.strip():
+                continue
+            seen += 1
+            # Tally directional language at coarse granularity. We only
+            # care whether the section reads net-bullish / net-bearish /
+            # mixed — not the precise sentiment score.
+            buys = len(_BUY_RE.findall(sub_val))
+            sells = len(_SELL_RE.findall(sub_val))
+            if buys > sells:
+                agreement_score += 1
+                notes.append(f"`{state_key}.{sub_key}` reads net-bullish")
+            elif sells > buys:
+                agreement_score -= 1
+                notes.append(f"`{state_key}.{sub_key}` reads net-bearish")
+            else:
+                notes.append(f"`{state_key}.{sub_key}` is mixed/neutral")
+
+    if seen == 0:
+        return "unknown", notes
+    if agreement_score == seen:
+        return "agree", notes
+    if agreement_score == -seen:
+        return "agree", notes  # unanimous bearish is also "agreement"
+    if abs(agreement_score) <= 1 and seen >= 3:
+        return "disagree", notes
+    return "mixed", notes
+
+
+def _data_freshness(trade_date: str, run_date: date | None = None) -> dict[str, Any]:
+    """Best-effort age check on the trade_date we reasoned over."""
+    today = run_date or date.today()
+    out: dict[str, Any] = {"trade_date": trade_date, "checked_at": today.isoformat()}
+    try:
+        td = date.fromisoformat(trade_date)
+    except (TypeError, ValueError):
+        out["age_days"] = None
+        out["status"] = "unknown"
+        return out
+    age = (today - td).days
+    out["age_days"] = age
+    if age < 0:
+        out["status"] = "future"  # forward-looking dry-run / smoke test
+    elif age <= 2:
+        out["status"] = "fresh"
+    elif age <= 14:
+        out["status"] = "recent"
+    else:
+        out["status"] = "stale"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Risk manager — the heart of the layer
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _RiskInputs:
+    signal: str
+    confidence: int
+    current_price: float | None
+    entry_zone: tuple[float, float] | None
+    stop_level: float | None
+    target_zone: tuple[float, float] | None
+    agreement: str
+    freshness: dict[str, Any]
+    catalysts: list[str]
+    risk_flags: list[str]
+
+
+def _bracket_around(price: float, *, low_pct: float, high_pct: float) -> tuple[float, float]:
+    """Return a low/high bracket around price using fractional pcts.
+
+    e.g. ``_bracket_around(100, low_pct=0.02, high_pct=0.04)`` → ``(98.0, 104.0)``.
+    """
+    return (round(price * (1 - low_pct), 2), round(price * (1 + high_pct), 2))
+
+
+def _reward_risk_ratio(
+    current: float | None,
+    stop: float | None,
+    target: float | None,
+) -> float | None:
+    """Standard R:R as ``(target - entry) / (entry - stop)`` (long bias).
+
+    Returns None when any leg is missing or the math degenerates (zero
+    risk = infinite ratio = nonsense).
+    """
+    if current is None or stop is None or target is None:
+        return None
+    if stop >= current or target <= current:
+        return 0.0
+    risk = current - stop
+    reward = target - current
+    if risk <= 0:
+        return None
+    return round(reward / risk, 2)
+
+
+def _apply_risk_gates(
+    cfg: DecisionConfig,
+    inp: _RiskInputs,
+) -> tuple[str, str, list[str], int, float, float, float | None]:
+    """Apply the risk-manager rule set.
+
+    Returns ``(signal, status, gate_notes, confidence_after_penalties,
+    max_position_pct, max_risk_per_trade_pct, reward_risk_ratio)``.
+
+    The rules are intentionally simple, deterministic, and conservative:
+
+    1. Missing current price → ``Needs data`` (never recommend a trade).
+    2. Stale data → confidence penalty.
+    3. Disagreement → confidence penalty.
+    4. R:R below threshold → demote to Watchlist regardless of signal.
+    5. Cap position size and per-trade risk to configured maxima.
+    """
+    notes: list[str] = []
+    sig = inp.signal or SIGNAL_HOLD
+    conf = max(0, min(100, int(inp.confidence)))
+
+    # --- Rule 1: missing current price → cannot size a trade ---
+    if inp.current_price is None:
+        notes.append("No current/reference price found — gating to Needs data.")
+        return (
+            sig,
+            STATUS_NEEDS_DATA,
+            notes,
+            conf,
+            0.0,                       # cannot recommend any size
+            0.0,                       # cannot recommend any risk
+            None,
+        )
+
+    # --- Rule 2: stale data penalty ---
+    if inp.freshness.get("status") == "stale":
+        conf = max(0, conf - cfg.stale_data_penalty)
+        notes.append(
+            f"Data is stale (age={inp.freshness.get('age_days')}d) — "
+            f"confidence -{cfg.stale_data_penalty}."
+        )
+
+    # --- Rule 3: disagreement penalty ---
+    if inp.agreement == "disagree":
+        conf = max(0, conf - cfg.disagreement_penalty)
+        notes.append(
+            f"Agent debates disagree — confidence -{cfg.disagreement_penalty}."
+        )
+    elif inp.agreement == "mixed":
+        conf = max(0, conf - cfg.disagreement_penalty // 2)
+        notes.append(
+            f"Agent debates mixed — confidence -{cfg.disagreement_penalty // 2}."
+        )
+
+    # --- Compute a reward/risk ratio from whatever zones we have ---
+    entry_mid = inp.current_price
+    if inp.entry_zone:
+        entry_mid = sum(inp.entry_zone) / 2
+
+    target_mid: float | None = None
+    if inp.target_zone:
+        target_mid = sum(inp.target_zone) / 2
+    rr = _reward_risk_ratio(entry_mid, inp.stop_level, target_mid)
+
+    # --- Rule 4: insufficient R:R demotes to Watchlist ---
+    rr_below = rr is not None and rr < cfg.min_reward_risk
+    if rr_below and sig in (SIGNAL_STRONG_BUY, SIGNAL_BUY):
+        notes.append(
+            f"Reward/risk {rr} < min {cfg.min_reward_risk} — "
+            f"demoted from {sig} to Watchlist."
+        )
+        sig = SIGNAL_WATCHLIST
+
+    # --- Rule 5: position / risk caps ---
+    cap_pos = float(cfg.max_position_pct)
+    cap_risk = float(cfg.max_risk_per_trade_pct)
+    # Lower-confidence ideas get a smaller cap. Linear taper.
+    confidence_factor = max(0.25, conf / 100.0)
+    sized_pos = round(cap_pos * confidence_factor, 2)
+    sized_risk = round(cap_risk * confidence_factor, 3)
+    if sized_pos < cap_pos:
+        notes.append(
+            f"Position cap scaled by confidence: {sized_pos}% (max {cap_pos}%)."
+        )
+    if sized_risk < cap_risk:
+        notes.append(
+            f"Risk cap scaled by confidence: {sized_risk}% (max {cap_risk}%)."
+        )
+
+    # --- Final status ---
+    if sig == SIGNAL_AVOID:
+        status = STATUS_DO_NOT_TRADE
+    elif sig in (SIGNAL_TRIM, SIGNAL_HOLD):
+        # Trim/Hold are advisory only — not buy candidates.
+        status = STATUS_DO_NOT_TRADE if sig == SIGNAL_TRIM else STATUS_WATCHLIST
+    elif sig == SIGNAL_WATCHLIST:
+        status = STATUS_WATCHLIST
+    elif sig in (SIGNAL_BUY, SIGNAL_STRONG_BUY):
+        # A trade candidate must clear the R:R bar AND have a positive
+        # ratio (i.e. we actually computed one).
+        if rr is None:
+            notes.append(
+                "Could not compute reward/risk — keeping on watchlist."
+            )
+            status = STATUS_WATCHLIST
+        elif rr < cfg.min_reward_risk:
+            status = STATUS_WATCHLIST
+        else:
+            status = STATUS_TRADE
+    else:
+        status = STATUS_WATCHLIST
+
+    return sig, status, notes, conf, sized_pos, sized_risk, rr
+
+
+# ---------------------------------------------------------------------------
+# Catalysts / risk flag extraction (cheap + deterministic)
+# ---------------------------------------------------------------------------
+
+_CATALYST_PATTERNS = (
+    ("earnings", r"\bearnings\b|\bEPS\b|\bguidance\b"),
+    ("dividend", r"\bdividend\b|\bex-?date\b"),
+    ("buyback", r"\bbuyback\b|\brepurchase\b"),
+    ("product", r"\bproduct (launch|release)\b|\blaunch\b"),
+    ("regulatory", r"\bSEC\b|\bFDA\b|\bregulatory\b|\bantitrust\b"),
+    ("macro", r"\bFOMC\b|\bCPI\b|\bGDP\b|\binflation\b|\brates?\b"),
+)
+
+_RISK_FLAG_PATTERNS = (
+    ("earnings_uncertainty", r"\bearnings (this|next) week|earnings on\b"),
+    ("guidance_cut", r"\bcut guidance|lower(ed)? guidance|missed (estimates|expectations)\b"),
+    ("downgrade", r"\bdowngrade|downgraded\b"),
+    ("litigation", r"\blawsuit|litigation|investigation\b"),
+    ("dilution", r"\bdilution|secondary offering|share offering\b"),
+    ("liquidity", r"\bthin volume|illiquid|low (daily )?volume\b"),
+)
+
+
+def _scan_patterns(
+    text: str, patterns: tuple[tuple[str, str], ...]
+) -> list[str]:
+    if not text:
+        return []
+    out: list[str] = []
+    for label, pat in patterns:
+        if re.search(pat, text, flags=re.IGNORECASE):
+            out.append(label)
+    return out
+
+
+def _aggregate_text(reports: dict[str, Any]) -> str:
+    """Concatenate the textual report bodies into one search blob."""
+    parts: list[str] = []
+    for k in (
+        "market_report", "sentiment_report", "news_report",
+        "fundamentals_report", "macro_report", "options_report",
+        "valuation_report", "investment_plan", "trader_investment_plan",
+        "final_trade_decision",
+    ):
+        v = reports.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v)
+    return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Confidence scoring
+# ---------------------------------------------------------------------------
+
+
+def _score_confidence(
+    cfg: DecisionConfig,
+    signal: str,
+    reports: dict[str, Any],
+    decision: Any,
+) -> int:
+    """Initial confidence (0–100) before risk-gate penalties.
+
+    The score is a sum of small, deterministic boosts. We keep it
+    intentionally legible so a curious user can read this function and
+    tell exactly why their plan got 67 instead of 72.
+    """
+    if signal == SIGNAL_AVOID:
+        return 30  # we still report a number; the AVOID label is the signal
+    if signal in (SIGNAL_HOLD, SIGNAL_TRIM):
+        return 40
+    base = {
+        SIGNAL_STRONG_BUY: cfg.confidence_strong_buy + 5,
+        SIGNAL_BUY: cfg.confidence_buy + 5,
+        SIGNAL_WATCHLIST: cfg.confidence_watchlist,
+    }.get(signal, 50)
+
+    # Small boost for each rich agent section we have. More signal =
+    # more confidence — but capped so it can't swamp the base.
+    boost = 0
+    for k in (
+        "market_report", "sentiment_report", "news_report",
+        "fundamentals_report", "investment_plan", "trader_investment_plan",
+        "final_trade_decision",
+    ):
+        v = reports.get(k)
+        if isinstance(v, str) and len(v.strip()) > 200:
+            boost += 2
+
+    # Boost when we got a structured pydantic decision (vs. a free text blob).
+    if isinstance(decision, dict) and decision.get("signal"):
+        boost += 5
+    return max(0, min(100, base + min(boost, 15)))
+
+
+# ---------------------------------------------------------------------------
+# Backtest stub — placeholder, never fabricated
+# ---------------------------------------------------------------------------
+
+
+def _backtest_stub() -> dict[str, Any]:
+    return {
+        "status": "not_run",
+        "interface": "scaffold.trading_decision.run_backtest",
+        "note": (
+            "Backtest support is a placeholder. No historical performance "
+            "is fabricated. Implement run_backtest(plan, history) to wire "
+            "in a real engine."
+        ),
+    }
+
+
+def run_backtest(_plan: dict[str, Any], _history: Any = None) -> dict[str, Any]:
+    """Reserved interface stub — explicitly returns a not-run result.
+
+    Kept here so external callers can ``from scaffold.trading_decision
+    import run_backtest`` and have a stable target to monkeypatch / wire
+    a real engine into without touching the planner. We refuse to invent
+    historical numbers.
+    """
+    return _backtest_stub()
+
+
+# ---------------------------------------------------------------------------
+# Public: build_trade_plan
+# ---------------------------------------------------------------------------
+
+
+def build_trade_plan(
+    *,
+    ticker: str,
+    trade_date: str,
+    reports: dict[str, Any] | None = None,
+    decision: Any = None,
+    final_state: Any = None,
+    simulation: dict[str, Any] | None = None,
+    alpaca: dict[str, Any] | None = None,
+    current_price: float | None = None,
+    config: DecisionConfig | None = None,
+    run_date: date | None = None,
+) -> dict[str, Any]:
+    """Construct a structured trade plan dict from agent run outputs.
+
+    All inputs are *optional* except ticker and trade_date. Missing
+    inputs degrade gracefully:
+
+      * No ``current_price`` and no price recoverable from reports →
+        plan goes to ``Needs data`` and recommends 0% size.
+      * No ``decision`` and no ``final_trade_decision`` text → signal
+        defaults to ``Watchlist``.
+      * No ``simulation`` block → entry/target zones are derived from a
+        conservative default bracket around the current price.
+    """
+    cfg = config or DecisionConfig()
+    reports = reports or {}
+    text_blob = _aggregate_text(reports)
+
+    # --- Resolve current/reference price from caller, alpaca snapshot, or text ---
+    cur = _coerce_price(current_price)
+    if cur is None and alpaca:
+        # Be tolerant of multiple shapes for the alpaca payload.
+        for k in ("last_price", "current_price", "price"):
+            cur = cur or _coerce_price(alpaca.get(k))
+        snap = alpaca.get("account_snapshot") if isinstance(alpaca, dict) else None
+        if cur is None and isinstance(snap, dict):
+            cur = _coerce_price(snap.get("last_price"))
+    if cur is None and simulation:
+        cur = _coerce_price((simulation.get("inputs") or {}).get("last_price"))
+    if cur is None:
+        cur = _first_price_in_text(text_blob)
+
+    # --- Resolve a signal ---
+    sig = _extract_decision_signal(decision)
+    if not sig and isinstance(reports.get("final_trade_decision"), str):
+        sig = _normalize_signal_string(reports["final_trade_decision"])
+    if not sig:
+        sig = SIGNAL_WATCHLIST
+
+    # --- Rationale bullets ---
+    rationale: list[str] = []
+    for src_key in (
+        "final_trade_decision", "trader_investment_plan",
+        "investment_plan", "fundamentals_report", "market_report",
+    ):
+        v = reports.get(src_key)
+        if isinstance(v, str):
+            rationale.extend(_bullets_from_text(v, limit=3))
+        if len(rationale) >= 5:
+            break
+    rationale = rationale[:5]
+    if not rationale:
+        rationale = ["No structured rationale recovered from agent reports."]
+
+    # --- Catalysts / risk flags ---
+    catalysts = _scan_patterns(text_blob, _CATALYST_PATTERNS)
+    risk_flags = _scan_patterns(text_blob, _RISK_FLAG_PATTERNS)
+
+    # --- Agent agreement / freshness ---
+    agreement, agreement_notes = _agent_agreement(reports)
+    freshness = _data_freshness(trade_date, run_date=run_date)
+
+    # --- Entry / stop / target zones ---
+    entry_zone: tuple[float, float] | None = None
+    stop: float | None = None
+    target: tuple[float, float] | None = None
+    if cur is not None:
+        # Default entry around current price ± 1%.
+        entry_zone = _bracket_around(cur, low_pct=0.01, high_pct=0.01)
+        # Stop = current * (1 - default_stop_pct).
+        stop = round(cur * (1 - cfg.default_stop_pct), 2)
+        # Target = current + default_target_multiple * (current - stop).
+        risk_dist = cur - stop
+        target_low = round(cur + risk_dist * cfg.default_target_multiple * 0.9, 2)
+        target_high = round(cur + risk_dist * cfg.default_target_multiple * 1.1, 2)
+        target = (target_low, target_high)
+        # Prefer simulation percentiles if we have a 30-day horizon.
+        if simulation:
+            horizons = (simulation.get("horizons") or {})
+            for hkey in ("1m", "30d", "1mo", "21d"):
+                hb = horizons.get(hkey)
+                if isinstance(hb, dict) and hb.get("data_available"):
+                    pct = hb.get("percentiles") or {}
+                    p25 = _coerce_price(pct.get("p25"))
+                    p75 = _coerce_price(pct.get("p75"))
+                    if p25 and p75 and p25 < p75:
+                        target = (p25 if p25 > cur else target[0], max(p75, target[1]))
+                        if p25 < cur:
+                            stop = min(stop, round(p25, 2))
+                    break
+
+    # --- Confidence + risk gates ---
+    initial_conf = _score_confidence(cfg, sig, reports, decision)
+    inp = _RiskInputs(
+        signal=sig,
+        confidence=initial_conf,
+        current_price=cur,
+        entry_zone=entry_zone,
+        stop_level=stop,
+        target_zone=target,
+        agreement=agreement,
+        freshness=freshness,
+        catalysts=catalysts,
+        risk_flags=risk_flags,
+    )
+    sig, status, gate_notes, conf, pos_pct, risk_pct, rr = _apply_risk_gates(cfg, inp)
+
+    # --- Follow-up date ---
+    try:
+        td = date.fromisoformat(trade_date)
+    except (TypeError, ValueError):
+        td = run_date or date.today()
+    follow_up = (td + timedelta(days=cfg.follow_up_days)).isoformat()
+
+    plan: dict[str, Any] = {
+        "ticker": ticker,
+        "trade_date": trade_date,
+        "as_of": (run_date or date.today()).isoformat(),
+        "current_price": cur,
+        "reference_price_source": (
+            "caller" if current_price else
+            "alpaca" if alpaca and cur is not None else
+            "simulation" if simulation and cur is not None else
+            "report_text" if cur is not None else
+            "none"
+        ),
+        "signal": sig,
+        "confidence": conf,
+        "rationale": rationale,
+        "catalyst_summary": catalysts,
+        "risk_flags": risk_flags,
+        "data_freshness": freshness,
+        "agent_agreement": {"label": agreement, "notes": agreement_notes},
+        "portfolio_fit": {
+            # Placeholders — wired so a future portfolio-context layer can
+            # fill them in without changing the schema.
+            "current_weight_pct": None,
+            "target_weight_pct": None,
+            "sector_concentration_pct": None,
+            "correlation_to_holdings": None,
+        },
+        "entry_zone": list(entry_zone) if entry_zone else None,
+        "stop_level": stop,
+        "target_zone": list(target) if target else None,
+        "reward_risk_ratio": rr,
+        "max_position_pct": pos_pct,
+        "max_risk_per_trade_pct": risk_pct,
+        "follow_up_date": follow_up,
+        "status": status,
+        "risk_manager_notes": gate_notes,
+        "config": cfg.as_dict(),
+        "backtest": _backtest_stub(),
+        "disclaimer": DISCLAIMER,
+        # Intentionally last so jq-style consumers see the warning even
+        # if they just `.[-1]` the keys.
+        "no_orders_placed": True,
+    }
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# Convenience wrapper for run.py-style payloads
+# ---------------------------------------------------------------------------
+
+
+def decision_from_run_payload(
+    payload: dict[str, Any],
+    *,
+    config: DecisionConfig | None = None,
+    current_price: float | None = None,
+    run_date: date | None = None,
+) -> dict[str, Any]:
+    """Build a trade plan from a ``scaffold/run.py`` JSON payload.
+
+    Accepts either the dict that ``run.py`` writes to disk or the same
+    dict held in memory. Missing keys are tolerated.
+    """
+    return build_trade_plan(
+        ticker=str(payload.get("ticker", "?")),
+        trade_date=str(payload.get("trade_date", "")),
+        reports=payload.get("reports") or {},
+        decision=payload.get("decision"),
+        final_state=payload.get("final_state"),
+        simulation=payload.get("simulation"),
+        alpaca=payload.get("alpaca"),
+        current_price=current_price,
+        config=config,
+        run_date=run_date,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Renderers
+# ---------------------------------------------------------------------------
+
+
+def render_markdown_card(plan: dict[str, Any]) -> str:
+    """Compact Markdown card. Designed to embed inside the larger report."""
+    sig = plan.get("signal", "?")
+    status = plan.get("status", "?")
+    conf = plan.get("confidence", 0)
+    cur = plan.get("current_price")
+    ez = plan.get("entry_zone")
+    sl = plan.get("stop_level")
+    tz = plan.get("target_zone")
+    rr = plan.get("reward_risk_ratio")
+    pos = plan.get("max_position_pct")
+    risk_pct = plan.get("max_risk_per_trade_pct")
+
+    lines: list[str] = []
+    lines.append(f"## Trade Plan — {plan.get('ticker', '?')} @ {plan.get('trade_date', '?')}")
+    lines.append("")
+    lines.append(f"> **{DISCLAIMER}**")
+    lines.append("")
+    lines.append(f"**Signal:** `{sig}` &nbsp; "
+                 f"**Confidence:** `{conf}/100` &nbsp; "
+                 f"**Status:** `{status}`")
+    lines.append("")
+    lines.append("| Field | Value |")
+    lines.append("|---|---|")
+    lines.append(f"| Current / reference price | `{cur if cur is not None else 'n/a'}` "
+                 f"(source: {plan.get('reference_price_source')}) |")
+    if ez:
+        lines.append(f"| Entry zone | `{ez[0]} – {ez[1]}` |")
+    else:
+        lines.append("| Entry zone | _n/a_ |")
+    lines.append(f"| Stop level | `{sl if sl is not None else 'n/a'}` |")
+    if tz:
+        lines.append(f"| Target zone | `{tz[0]} – {tz[1]}` |")
+    else:
+        lines.append("| Target zone | _n/a_ |")
+    lines.append(f"| Reward / risk | `{rr if rr is not None else 'n/a'}` |")
+    lines.append(f"| Max position size | `{pos}%` |")
+    lines.append(f"| Max risk per trade | `{risk_pct}%` |")
+    lines.append(f"| Data freshness | "
+                 f"`{plan.get('data_freshness', {}).get('status', 'n/a')}` "
+                 f"(age={plan.get('data_freshness', {}).get('age_days', '?')}d) |")
+    lines.append(f"| Agent agreement | "
+                 f"`{plan.get('agent_agreement', {}).get('label', 'n/a')}` |")
+    lines.append(f"| Follow-up date | `{plan.get('follow_up_date')}` |")
+    lines.append("")
+
+    rationale = plan.get("rationale") or []
+    if rationale:
+        lines.append("**Rationale:**")
+        for r in rationale:
+            lines.append(f"- {r}")
+        lines.append("")
+
+    catalysts = plan.get("catalyst_summary") or []
+    if catalysts:
+        lines.append("**Catalysts:** " + ", ".join(f"`{c}`" for c in catalysts))
+        lines.append("")
+
+    risks = plan.get("risk_flags") or []
+    if risks:
+        lines.append("**Risk flags:** " + ", ".join(f"`{r}`" for r in risks))
+        lines.append("")
+
+    notes = plan.get("risk_manager_notes") or []
+    if notes:
+        lines.append("**Risk manager notes:**")
+        for n in notes:
+            lines.append(f"- {n}")
+        lines.append("")
+
+    bt = plan.get("backtest") or {}
+    if bt:
+        lines.append(f"_Backtest:_ `{bt.get('status', 'unknown')}` "
+                     f"— {bt.get('note', '')}")
+        lines.append("")
+
+    lines.append("_No orders are placed. This card is read-only research output._")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_trade_plan(plan: dict[str, Any], json_path: Path) -> Path:
+    """Write the plan to disk as JSON. Returns the path."""
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(plan, indent=2, default=str), encoding="utf-8")
+    return json_path

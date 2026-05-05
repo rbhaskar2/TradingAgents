@@ -122,6 +122,14 @@ Provider/model overrides (any subcommand): `--provider openai
 loaded from `.env` at the repo root. **No automatic order placement;
 Alpaca is read-only. Educational use only — not financial advice.**
 
+Every `single` / `multi` / `portfolio` / `retirement` run also emits a
+**Trading Decision Layer** plan (signal, confidence, entry/stop/target,
+reward/risk, position cap, follow-up date) as a JSON sidecar plus an
+embedded Markdown card — see [Trading Decision Layer](#trading-decision-layer-read-only-research-planner)
+below. Disable with `--no-trade-plan`. Knobs:
+`--max-position-pct`, `--max-risk-per-trade-pct`, `--min-reward-risk`,
+`--follow-up-days`.
+
 For the full scaffold reference (config schema, custom agents,
 simulation knobs, Alpaca details), see [`scaffold/README.md`](scaffold/README.md).
 
@@ -181,6 +189,110 @@ Web UI: pick **retirement-funds** from the Mode dropdown, upload the
 CSV, click Submit. The CSV preview detects the roster format
 automatically and offers a one-click switch to Retirement Fund
 Analyzer mode if you uploaded one in another mode.
+
+### Trading Decision Layer (read-only research planner)
+
+The Trading Decision Layer converts each per-ticker run's agent
+reports, structured decision payload, and (if available) simulation /
+Alpaca snapshot into a compact **research-only** trade plan. It runs
+after `TradingAgentsGraph.propagate()` finishes and writes both:
+
+- a JSON sidecar (`<ticker>_<date>_<stamp>_trade_plan.json`), and
+- a Markdown card embedded near the top of the run's `.md` report.
+
+**Read-only, no broker, no order placement.** The module imports no
+broker SDKs, exposes no `submit_order` / `place_order` / `buy` / `sell`
+function, and every plan carries an explicit
+`"no_orders_placed": true` flag plus the disclaimer banner. Tests
+enforce these invariants statically.
+
+Plan fields:
+
+- `ticker`, `trade_date`, `current_price`, `reference_price_source`
+- `signal` ∈ `Strong Buy`, `Buy`, `Watchlist`, `Hold`, `Trim`, `Avoid`
+- `confidence` 0–100 (with deterministic scoring + risk-gate penalties)
+- `rationale` bullets, `catalyst_summary`, `risk_flags`
+- `data_freshness` (`fresh`, `recent`, `stale`, `future`, `unknown`)
+- `agent_agreement` (`agree`, `mixed`, `disagree`, `unknown`)
+- `entry_zone`, `stop_level`, `target_zone`, `reward_risk_ratio`
+- `max_position_pct`, `max_risk_per_trade_pct` (caps scaled by confidence)
+- `portfolio_fit` placeholders (current/target weight, sector concentration)
+- `follow_up_date`
+- `status` ∈ `Trade candidate`, `Watchlist`, `Do not trade`, `Needs data`
+- `backtest.status` always `"not_run"` — no historical performance
+  is fabricated; the interface stub at
+  `scaffold.trading_decision.run_backtest` is a documented placeholder.
+
+Risk-manager rules (deterministic, configurable):
+
+1. Missing current price → `Needs data`, position 0%, risk 0%.
+2. Stale data (>14d) → confidence penalty.
+3. Bull/bear or risk-team disagreement → confidence penalty.
+4. Reward/risk below `min_reward_risk` → demote `Buy`/`Strong Buy` to
+   `Watchlist` regardless of LLM verdict.
+5. Position size and per-trade risk capped at `max_position_pct`
+   (default 3%) and `max_risk_per_trade_pct` (default 0.5%), then
+   scaled down linearly with confidence.
+
+CLI (Mac / Linux):
+
+```bash
+# Single-ticker run, defaults: 3% position cap, 0.5% risk/trade,
+# 1.5 min reward/risk, follow-up in 7 days. Output JSON + MD card.
+python scaffold/run_one_go.py single NVDA
+
+# Tighter risk knobs:
+python scaffold/run_one_go.py single NVDA \
+    --max-position-pct 2.0 \
+    --max-risk-per-trade-pct 0.25 \
+    --min-reward-risk 2.0 \
+    --follow-up-days 5
+
+# Multi-ticker, deep custom-agent depth, decision layer on by default:
+python scaffold/run_one_go.py multi NVDA AAPL MSFT --depth deep
+
+# Disable the decision layer for a quick agent-only run:
+python scaffold/run_one_go.py single NVDA --no-trade-plan
+
+# Dry-run echoes the merged trading_decision config block:
+python scaffold/run_one_go.py single NVDA --dry-run
+
+# Per-ticker JSON sidecars under scaffold/runs/:
+ls scaffold/runs/*_trade_plan.json
+```
+
+YAML knobs (under a top-level `trading_decision:` block):
+
+```yaml
+trading_decision:
+  enabled: true
+  max_position_pct: 3.0
+  max_risk_per_trade_pct: 0.5
+  min_reward_risk: 1.5
+  confidence_strong_buy: 75
+  confidence_buy: 60
+  confidence_watchlist: 45
+  follow_up_days: 7
+  disagreement_penalty: 15
+  stale_data_penalty: 10
+  default_stop_pct: 0.06
+  default_target_multiple: 2.0
+```
+
+Web UI: every run that produces `*_trade_plan.json` sidecars surfaces
+them in the per-job **Explain calculations** panel, with the signal,
+confidence, entry/stop/target, R:R, position/risk caps, follow-up
+date, agent agreement, data freshness, rationale bullets, and risk
+manager notes. The card shows the same disclaimer banner as the
+Markdown.
+
+**Safety reminder.** This is research output, not financial advice.
+Verify every input, double-check current prices against your broker,
+and never trade based solely on these recommendations. The scaffold
+will refuse to place orders even if you ask it to — the read-only
+posture is enforced both by the broker integration (Alpaca client
+hard-codes `allow_order_placement=False`) and by the absence of any
+order-submission code in the decision layer.
 
 ## TradingAgents Framework
 
