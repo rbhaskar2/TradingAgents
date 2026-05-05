@@ -259,6 +259,47 @@ CSV, click Submit. The CSV preview detects the roster format
 automatically and offers a one-click switch to Retirement Fund
 Analyzer mode if you uploaded one in another mode.
 
+### Settings panel (web UI)
+
+The local web UI ships with a Settings page (`http://127.0.0.1:8765/settings`)
+where you can edit the defaults that prefill the run form and seed CLI
+flags when omitted. Editable fields:
+
+- Default provider (ollama / openai / anthropic / google / deepseek /
+  openrouter / xai), default Ollama / deep / quick model names.
+- Default trade-date mode (`today` or an `explicit` YYYY-MM-DD pin).
+- Output language and language-guard mode (off / warn / flag /
+  translate / fail).
+- Default run depth (off / lite / deep).
+- Retirement preset (`etf` / `fidelity` / `custom`) plus a custom
+  ticker list when `custom` is selected.
+- Trading-decision knobs: max position %, max risk per trade %,
+  min reward / risk, follow-up days.
+
+**Storage.** Settings persist to `~/.tradingagents/config.yaml`
+(mode `0o600`, owner-only). Override the path with
+`TRADINGAGENTS_SETTINGS_FILE=/abs/path.yaml` or `XDG_CONFIG_HOME`.
+The file is **never** allowed to contain API keys, secrets, tokens,
+or passwords — the validator rejects any payload with credential-shaped
+keys, and the underlying `.env` is not read by the Settings code at all.
+
+**Precedence.** For every field the resolution order is:
+
+1. explicit CLI flag (e.g. `--deep-model`, `--trade-date`)
+2. saved settings file
+3. environment variable (e.g. `$TRADINGAGENTS_DEFAULT_MODEL`)
+4. built-in fallback
+
+So an env var seeds the *initial* default the user sees the first time
+they open the Settings page; once they save, the saved value wins until
+they hit **Reset to defaults**, which deletes the file.
+
+API endpoints (loopback only):
+
+- `GET  /api/settings` — current settings, schema, fallback, file path.
+- `POST /api/settings` — save settings (JSON body, validated).
+- `POST /api/settings/reset` — delete the file and return fallbacks.
+
 ### Trading Decision Layer (read-only research planner)
 
 The Trading Decision Layer converts each per-ticker run's agent
