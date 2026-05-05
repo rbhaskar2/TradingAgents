@@ -1220,7 +1220,7 @@ INDEX_HTML = """<!doctype html>
 <header>
   <h1>TradingAgents <span class=\"sub\">local control panel</span></h1>
   <p class=\"banner\">Local-only · 127.0.0.1 · read-only · no order placement</p>
-  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/settings\">Settings</a></nav>
+  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/library\">Library</a> · <a href=\"/settings\">Settings</a></nav>
 </header>
 
 <main>
@@ -1662,6 +1662,46 @@ textarea { resize: vertical; font-family: var(--font-mono); }
 .reports th { color: var(--muted); font-weight: 500; }
 .reports a { color: var(--accent); text-decoration: none; }
 .reports a:hover { text-decoration: underline; }
+.libtoolbar {
+  display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0;
+  align-items: center;
+}
+.libtoolbar .sep { color: var(--muted); padding: 0 4px; }
+.libtoolbar button {
+  padding: 4px 10px; font-size: 12px; background: var(--panel-2);
+  color: var(--ink); border: 1px solid var(--border); border-radius: 4px;
+  cursor: pointer;
+}
+.libtoolbar button:hover { background: var(--border); }
+.libtoolbar button.danger { border-color: #5a2222; color: var(--fail); }
+.libtoolbar button.danger:hover { background: #2a1414; }
+.libfilter input {
+  background: var(--panel-2); color: var(--ink);
+  border: 1px solid var(--border); border-radius: 4px;
+  padding: 4px 8px; font-size: 12px; width: 220px;
+}
+.libstatus {
+  margin: 8px 0; padding: 8px 10px; border-radius: 4px;
+  font-size: 12px; background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+.libstatus.ok { border-color: #1f4a30; color: var(--ok); }
+.libstatus.err { border-color: #5a2222; color: var(--fail); }
+.libtable .libt {
+  width: 100%; border-collapse: collapse; font-size: 12px;
+}
+.libtable .libt th, .libtable .libt td {
+  text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.libtable .libt th { color: var(--muted); font-weight: 500; }
+.libtable .libt tr.kept { background: rgba(57, 217, 138, 0.04); }
+.libtable .libt .keepcol { text-align: center; color: var(--warn); }
+.libtable .libt .files a {
+  color: var(--accent); text-decoration: none; margin-right: 4px;
+}
+.libtable .libt .files a:hover { text-decoration: underline; }
+.libtable .err { color: var(--fail); }
 footer {
   text-align: center;
   color: var(--muted);
@@ -2237,6 +2277,279 @@ def render_markdown(text: str) -> str:
     return "\n".join(out)
 
 
+LIBRARY_HTML = """<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<title>Report Library — TradingAgents</title>
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<link rel=\"stylesheet\" href=\"/static/style.css\">
+</head>
+<body>
+<header>
+  <h1>TradingAgents <span class=\"sub\">report library</span></h1>
+  <p class=\"banner\">Local-only · 127.0.0.1 · runs/uploads only · destructive actions confirm</p>
+  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/library\">Library</a> · <a href=\"/settings\">Settings</a></nav>
+</header>
+<main>
+<section class=\"card\">
+  <h2>Reports
+    <button class=\"link\" id=\"libRefresh\">Refresh</button>
+    <span id=\"libCount\" class=\"hint\"></span>
+  </h2>
+  <p class=\"hint\">
+    Mark reports as <strong>kept</strong> to protect them from cleanup.
+    Bulk actions act on the rows you select with the checkboxes.
+    All file actions are restricted to <code>scaffold/runs/</code> and
+    <code>scaffold/uploads/</code> — <code>.env</code>, source code, and
+    saved settings cannot be deleted.
+  </p>
+  <div class=\"libtoolbar\">
+    <label class=\"libfilter\">Filter
+      <input type=\"text\" id=\"libFilter\" placeholder=\"ticker / mode / signal\">
+    </label>
+    <span class=\"sep\">·</span>
+    <button type=\"button\" id=\"libKeepBtn\">Keep selected</button>
+    <button type=\"button\" id=\"libUnkeepBtn\">Un-keep selected</button>
+    <button type=\"button\" id=\"libDeleteBtn\" class=\"danger\">Delete selected</button>
+    <button type=\"button\" id=\"libExportBtn\">Export selected → Excel</button>
+    <button type=\"button\" id=\"libExportAllBtn\">Export all → Excel</button>
+    <span class=\"sep\">·</span>
+    <button type=\"button\" id=\"libCleanUnkeptBtn\" class=\"danger\">Clean unkept</button>
+    <button type=\"button\" id=\"libCleanUploadsBtn\" class=\"danger\">Clean uploads</button>
+    <button type=\"button\" id=\"libCleanLogsBtn\" class=\"danger\">Clean logs</button>
+  </div>
+  <div id=\"libStatus\" class=\"libstatus\" hidden></div>
+  <div id=\"libTable\" class=\"libtable\"><p class=\"hint\">Loading…</p></div>
+</section>
+</main>
+
+<footer>
+  <p>Education / research only — not financial advice.</p>
+</footer>
+
+<script src=\"/static/library.js\"></script>
+</body>
+</html>
+"""
+
+
+LIBRARY_JS = r"""// Report library page — discovery, keep/delete, Excel export.
+// All actions go through /api/library/* on 127.0.0.1.
+const $ = (s) => document.querySelector(s);
+const fmtSize = (n) => {
+  if (!Number.isFinite(n)) return '';
+  const u = ['B','KB','MB','GB'];
+  let f = n; let i = 0;
+  while (f >= 1024 && i < u.length - 1) { f /= 1024; i++; }
+  return (i === 0 ? Math.round(f) : f.toFixed(1)) + ' ' + u[i];
+};
+const fmtDur = (s) => {
+  if (s === null || s === undefined || s === '') return '';
+  if (s < 60) return Math.round(s) + 's';
+  if (s < 3600) return Math.round(s/60) + 'm';
+  return (s/3600).toFixed(1) + 'h';
+};
+let LIB_RUNS = [];
+
+function setStatus(msg, kind) {
+  const el = $('#libStatus');
+  if (!msg) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.className = 'libstatus' + (kind ? (' ' + kind) : '');
+  el.textContent = msg;
+}
+
+async function loadLibrary() {
+  $('#libTable').innerHTML = '<p class=\"hint\">Loading…</p>';
+  setStatus('');
+  try {
+    const r = await fetch('/api/library/reports');
+    if (!r.ok) throw new Error('http ' + r.status);
+    const data = await r.json();
+    LIB_RUNS = data.reports || [];
+    renderTable();
+    $('#libCount').textContent =
+      LIB_RUNS.length + ' run' + (LIB_RUNS.length === 1 ? '' : 's') +
+      ' · ' + (data.kept_count || 0) + ' kept';
+  } catch (e) {
+    $('#libTable').innerHTML =
+      '<p class=\"hint err\">Failed to load: ' + (e && e.message) + '</p>';
+  }
+}
+
+function renderTable() {
+  const filt = ($('#libFilter').value || '').toLowerCase().trim();
+  const rows = LIB_RUNS.filter((r) => {
+    if (!filt) return true;
+    const hay = [
+      r.ticker, r.fund_name, r.mode, r.signal, r.trade_date,
+      r.provider, r.deep_model, r.csv_filename
+    ].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(filt);
+  });
+  if (rows.length === 0) {
+    $('#libTable').innerHTML =
+      '<p class=\"hint\">No matching reports.</p>';
+    return;
+  }
+  let html = ['<table class=\"libt\">',
+    '<thead><tr>',
+    '<th><input type=\"checkbox\" id=\"libSelAll\"></th>',
+    '<th>Keep</th><th>Ticker / Fund</th><th>Mode</th><th>Trade date</th>',
+    '<th>Created</th><th>Runtime</th><th>Status</th><th>Signal</th>',
+    '<th>Conf</th><th>Provider</th><th>Model</th><th>Source CSV</th>',
+    '<th>Files</th><th>Size</th>',
+    '</tr></thead><tbody>'];
+  for (const r of rows) {
+    const id = r.primary_path || r.run_id;
+    const lab = r.ticker || r.fund_name || '—';
+    const created = (r.created_at || '').replace('T',' ').replace('Z','');
+    const conf = (r.confidence !== null && r.confidence !== undefined)
+                  ? Math.round(r.confidence) : '';
+    const star = r.kept ? '★' : '';
+    const trClass = r.kept ? 'kept' : '';
+    const fileLinks = (r.files || []).map((f) => {
+      const view = f.ext === 'md'
+        ? `<a href=\"/reports/view/${encodeURIComponent(f.rel)}\" target=\"_blank\">view</a>`
+        : '';
+      const raw = `<a href=\"/reports/raw/${encodeURIComponent(f.rel)}\" target=\"_blank\">${f.ext}</a>`;
+      return view ? raw + '·' + view : raw;
+    }).join(' ');
+    html.push(`<tr class=\"${trClass}\" data-rel=\"${id}\">`,
+      `<td><input type=\"checkbox\" class=\"librow\" value=\"${id}\"></td>`,
+      `<td class=\"keepcol\">${star}</td>`,
+      `<td>${lab}</td>`,
+      `<td>${r.mode || ''}</td>`,
+      `<td>${r.trade_date || ''}</td>`,
+      `<td title=\"${r.started_at || ''} → ${r.ended_at || ''}\">${created}</td>`,
+      `<td>${fmtDur(r.duration_seconds)}</td>`,
+      `<td>${r.status || ''}</td>`,
+      `<td>${r.signal || ''}</td>`,
+      `<td>${conf}</td>`,
+      `<td>${r.provider || ''}</td>`,
+      `<td>${r.deep_model || ''}</td>`,
+      `<td>${r.csv_filename || ''}</td>`,
+      `<td class=\"files\">${fileLinks}</td>`,
+      `<td>${fmtSize(r.total_size)}</td>`,
+      '</tr>');
+  }
+  html.push('</tbody></table>');
+  $('#libTable').innerHTML = html.join('');
+  $('#libSelAll').addEventListener('change', (ev) => {
+    const checked = ev.target.checked;
+    document.querySelectorAll('.librow').forEach((c) => { c.checked = checked; });
+  });
+}
+
+function selectedRels() {
+  return Array.from(document.querySelectorAll('.librow'))
+              .filter((c) => c.checked).map((c) => c.value);
+}
+
+async function postJson(path, body) {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body || {}),
+  });
+  let data = null;
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    const msg = (data && data.error) || ('http ' + r.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+async function keepSelected(kept) {
+  const rels = selectedRels();
+  if (!rels.length) { setStatus('Nothing selected.', 'err'); return; }
+  try {
+    await postJson('/api/library/keep', { runs: rels, kept });
+    setStatus(`Marked ${rels.length} run(s) as ${kept ? 'kept' : 'unkept'}.`, 'ok');
+    await loadLibrary();
+  } catch (e) {
+    setStatus('Failed: ' + e.message, 'err');
+  }
+}
+
+async function deleteSelected() {
+  const rels = selectedRels();
+  if (!rels.length) { setStatus('Nothing selected.', 'err'); return; }
+  if (!confirm(`Delete ${rels.length} run(s)? Kept runs are skipped.`)) return;
+  try {
+    const data = await postJson('/api/library/delete', { runs: rels, confirm: true });
+    setStatus(
+      `Deleted ${data.deleted.length} file(s); skipped ${data.skipped_kept.length} kept; ${data.errors.length} error(s).`,
+      data.errors.length ? 'err' : 'ok',
+    );
+    await loadLibrary();
+  } catch (e) {
+    setStatus('Failed: ' + e.message, 'err');
+  }
+}
+
+async function exportXlsx(rels) {
+  const params = new URLSearchParams();
+  for (const rel of (rels || [])) params.append('rel', rel);
+  setStatus('Generating .xlsx…', '');
+  const r = await fetch('/api/library/export.xlsx?' + params.toString());
+  if (!r.ok) {
+    let msg = 'http ' + r.status;
+    try { const j = await r.json(); msg = j.error || msg; } catch (e) {}
+    setStatus('Export failed: ' + msg, 'err');
+    return;
+  }
+  const blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'tradingagents_reports.xlsx';
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+  setStatus(`Exported ${rels && rels.length ? rels.length : 'all'} run(s).`, 'ok');
+}
+
+async function cleanAction(scope) {
+  const labels = {
+    unkept: 'unkept reports',
+    uploads: 'uploaded CSVs',
+    logs: 'web log files',
+  };
+  if (!confirm('Permanently delete ' + labels[scope] + '? Kept reports are not touched.')) return;
+  try {
+    const data = await postJson('/api/library/clean', { scope, confirm: true });
+    setStatus(
+      `${scope}: ${data.deleted.length} removed; ${data.errors.length} error(s).`,
+      data.errors.length ? 'err' : 'ok',
+    );
+    await loadLibrary();
+  } catch (e) {
+    setStatus('Failed: ' + e.message, 'err');
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('#libRefresh').addEventListener('click', loadLibrary);
+  $('#libFilter').addEventListener('input', renderTable);
+  $('#libKeepBtn').addEventListener('click', () => keepSelected(true));
+  $('#libUnkeepBtn').addEventListener('click', () => keepSelected(false));
+  $('#libDeleteBtn').addEventListener('click', deleteSelected);
+  $('#libExportBtn').addEventListener('click', () => {
+    const rels = selectedRels();
+    if (!rels.length) { setStatus('Nothing selected.', 'err'); return; }
+    exportXlsx(rels);
+  });
+  $('#libExportAllBtn').addEventListener('click', () => exportXlsx([]));
+  $('#libCleanUnkeptBtn').addEventListener('click', () => cleanAction('unkept'));
+  $('#libCleanUploadsBtn').addEventListener('click', () => cleanAction('uploads'));
+  $('#libCleanLogsBtn').addEventListener('click', () => cleanAction('logs'));
+  loadLibrary();
+});
+"""
+
+
 SETTINGS_HTML = """<!doctype html>
 <html lang=\"en\">
 <head>
@@ -2249,7 +2562,7 @@ SETTINGS_HTML = """<!doctype html>
 <header>
   <h1>TradingAgents <span class=\"sub\">settings</span></h1>
   <p class=\"banner\">Local-only · 127.0.0.1 · no secrets stored · file: <code>__SETTINGS_PATH__</code></p>
-  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/settings\">Settings</a></nav>
+  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/library\">Library</a> · <a href=\"/settings\">Settings</a></nav>
 </header>
 <main>
 <section class=\"card\">
@@ -2305,6 +2618,29 @@ SETTINGS_HTML = """<!doctype html>
         <input type=\"number\" step=\"1\" min=\"1\" max=\"365\" name=\"follow_up_days\" id=\"follow_up_days\">
       </label>
     </div>
+    <h2 style=\"margin-top:24px\">Data sources</h2>
+    <p class=\"hint\">
+      Configure which market-data providers the scaffold uses, and in
+      what order. <strong>Add API keys to <code>.env</code> in the repo
+      root, not here.</strong> This panel only stores the <em>names</em>
+      of the env vars that hold your keys — never the keys themselves.
+      If you don't add anything here, the default order is
+      <code>alpaca → yahoo</code>: Alpaca first when its creds are set,
+      otherwise yfinance.
+    </p>
+    <p class=\"hint\">
+      Built-in adapters: <code>alpaca</code> (read-only OHLCV;
+      requires <code>ALPACA_API_KEY</code> and
+      <code>ALPACA_SECRET_KEY</code>) and <code>yahoo</code>
+      (yfinance; no key required). Choose <code>custom</code> for a
+      placeholder row (e.g. polygon / finnhub / benzinga / quiver) —
+      preflight will surface it as <em>not implemented</em> until an
+      adapter ships.
+    </p>
+    <div id=\"dataSourcesTable\"></div>
+    <div class=\"row\">
+      <button type=\"button\" class=\"link\" id=\"addDataSourceBtn\">+ add provider</button>
+    </div>
     <div class=\"row\">
       <button type=\"submit\" class=\"primary\">Save settings</button>
       <button type=\"button\" class=\"link\" id=\"resetBtn\">Reset to defaults</button>
@@ -2357,6 +2693,10 @@ function applyToForm(s, schema) {
   const tickers = Array.isArray(s.custom_retirement_tickers)
     ? s.custom_retirement_tickers.join(' ') : (s.custom_retirement_tickers || '');
   document.getElementById('custom_retirement_tickers').value = tickers;
+  if (Array.isArray(schema.data_provider_types) && schema.data_provider_types.length) {
+    DATA_SOURCE_TYPES = schema.data_provider_types;
+  }
+  applyDataSources(s.data_sources || []);
 }
 
 function readForm() {
@@ -2371,6 +2711,61 @@ function readForm() {
   }
   out.custom_retirement_tickers =
     document.getElementById('custom_retirement_tickers').value;
+  out.data_sources = readDataSources();
+  return out;
+}
+
+let DATA_SOURCE_TYPES = ['alpaca', 'yahoo', 'custom'];
+
+function dataSourceRow(ds, idx) {
+  const wrap = document.createElement('div');
+  wrap.className = 'data-source-row';
+  wrap.style.cssText =
+    'display:grid;grid-template-columns:1fr 1fr 90px 90px 1.4fr 1.4fr auto;' +
+    'gap:6px;align-items:end;margin:6px 0;';
+  wrap.dataset.idx = String(idx);
+  const mk = (label, html) =>
+    `<label style=\"display:flex;flex-direction:column;font-size:.8em\">${label}${html}</label>`;
+  const opts = DATA_SOURCE_TYPES.map(
+    (t) => `<option value=\"${t}\"${t === ds.type ? ' selected' : ''}>${t}</option>`
+  ).join('');
+  wrap.innerHTML =
+    mk('name', `<input type=\"text\" data-field=\"name\" value=\"${(ds.name||'').replace(/\"/g,'&quot;')}\" placeholder=\"alpaca\">`) +
+    mk('type', `<select data-field=\"type\">${opts}</select>`) +
+    mk('enabled', `<input type=\"checkbox\" data-field=\"enabled\"${ds.enabled === false ? '' : ' checked'}>`) +
+    mk('priority', `<input type=\"number\" data-field=\"priority\" min=\"0\" max=\"10000\" value=\"${ds.priority ?? (10 + idx*10)}\">`) +
+    mk('api_key_env_var', `<input type=\"text\" data-field=\"api_key_env_var\" value=\"${(ds.api_key_env_var||'').replace(/\"/g,'&quot;')}\" placeholder=\"e.g. ALPACA_API_KEY\">`) +
+    mk('api_secret_env_var', `<input type=\"text\" data-field=\"api_secret_env_var\" value=\"${(ds.api_secret_env_var||'').replace(/\"/g,'&quot;')}\" placeholder=\"e.g. ALPACA_SECRET_KEY\">`) +
+    `<button type=\"button\" class=\"link\" data-action=\"remove\" title=\"remove\">×</button>`;
+  wrap.querySelector('button[data-action=\"remove\"]').addEventListener('click', () => {
+    wrap.remove();
+  });
+  return wrap;
+}
+
+function applyDataSources(rows) {
+  const tbl = document.getElementById('dataSourcesTable');
+  tbl.innerHTML = '';
+  (rows || []).forEach((ds, i) => tbl.appendChild(dataSourceRow(ds, i)));
+}
+
+function readDataSources() {
+  const tbl = document.getElementById('dataSourcesTable');
+  const out = [];
+  tbl.querySelectorAll('.data-source-row').forEach((row) => {
+    const get = (f) => row.querySelector(`[data-field=\"${f}\"]`);
+    const name = (get('name').value || '').trim();
+    const type = (get('type').value || '').trim();
+    if (!name && !type) return;
+    out.push({
+      name: name || type,
+      type: type,
+      enabled: get('enabled').checked,
+      priority: parseInt(get('priority').value || '100', 10),
+      api_key_env_var: (get('api_key_env_var').value || '').trim(),
+      api_secret_env_var: (get('api_secret_env_var').value || '').trim(),
+    });
+  });
   return out;
 }
 
@@ -2422,6 +2817,15 @@ document.getElementById('settingsForm').addEventListener('submit', (ev) => {
   ev.preventDefault(); saveSettings();
 });
 document.getElementById('resetBtn').addEventListener('click', resetSettings);
+document.getElementById('addDataSourceBtn').addEventListener('click', () => {
+  const tbl = document.getElementById('dataSourcesTable');
+  const idx = tbl.querySelectorAll('.data-source-row').length;
+  tbl.appendChild(dataSourceRow({
+    name: '', type: DATA_SOURCE_TYPES[0] || 'alpaca',
+    enabled: true, priority: 10 + idx*10,
+    api_key_env_var: '', api_secret_env_var: '',
+  }, idx));
+});
 loadSettings();
 </script>
 </body>
@@ -2675,7 +3079,10 @@ class _Handler(BaseHTTPRequestHandler):
                     "language_guard_modes": list(user_settings.ALLOWED_LANGUAGE_GUARD_MODES),
                     "trade_date_modes": list(user_settings.ALLOWED_TRADE_DATE_MODES),
                     "retirement_presets": list(user_settings.ALLOWED_RETIREMENT_PRESETS),
+                    "data_provider_types": list(user_settings.ALLOWED_DATA_PROVIDER_TYPES),
+                    "default_data_provider_order": list(user_settings.DEFAULT_DATA_PROVIDER_ORDER),
                 },
+                "resolved_data_providers": user_settings.resolve_data_provider_order(saved),
             })
             return
         if path == "/static/style.css":

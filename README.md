@@ -420,6 +420,12 @@ flags when omitted. Editable fields:
   ticker list when `custom` is selected.
 - Trading-decision knobs: max position %, max risk per trade %,
   min reward / risk, follow-up days.
+- **Data sources** — ordered list of market-data providers, each with
+  a `type` (`alpaca` / `yahoo` / `custom`), an `enabled` flag, a
+  `priority` integer (smaller = tried first), and the *names* of the
+  env vars that hold the keys (`api_key_env_var` /
+  `api_secret_env_var`). The settings file never holds raw key
+  material; see *Configuring data sources* below.
 
 **Storage.** Settings persist to `~/.tradingagents/config.yaml`
 (mode `0o600`, owner-only). Override the path with
@@ -444,6 +450,81 @@ API endpoints (loopback only):
 - `GET  /api/settings` — current settings, schema, fallback, file path.
 - `POST /api/settings` — save settings (JSON body, validated).
 - `POST /api/settings/reset` — delete the file and return fallbacks.
+
+### Configuring data sources
+
+The scaffold lets you choose, in order, which market-data providers
+back the OHLCV / fundamentals feeds. Configuration lives next to the
+other UI defaults at `~/.tradingagents/config.yaml`; raw API keys live
+in `.env` at the repo root and are referenced by name.
+
+**Default behavior — no configuration required.** If you don't
+configure anything, the scaffold tries `alpaca` first and falls back
+to `yahoo` (yfinance):
+
+- If `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (or the
+  `APCA_API_KEY_ID` / `APCA_API_SECRET_KEY` aliases) are present in
+  your environment, Alpaca is used for read-only OHLCV.
+- Otherwise the run falls back to yfinance, which needs no key.
+
+**Adding API keys.** Put them in `.env` at the repo root, for example:
+
+```
+ALPACA_API_KEY=PK...
+ALPACA_SECRET_KEY=...
+```
+
+Settings never reads or writes this file; the keys stay in `.env`.
+
+**Customizing the order or adding placeholders.** Either edit the
+table on the Settings page (Web UI → Settings → "Data sources") or
+hand-edit `~/.tradingagents/config.yaml`:
+
+```yaml
+settings:
+  data_sources:
+    - name: alpaca
+      type: alpaca
+      enabled: true
+      priority: 10
+      api_key_env_var: ALPACA_API_KEY
+      api_secret_env_var: ALPACA_SECRET_KEY
+    - name: yahoo
+      type: yahoo
+      enabled: true
+      priority: 50
+    - name: polygon         # placeholder for a future adapter
+      type: custom
+      enabled: true
+      priority: 5
+      api_key_env_var: POLYGON_API_KEY
+```
+
+Add a row of `type: custom` for providers like polygon, finnhub,
+benzinga, or quiver. The scaffold accepts and reports them, but does
+not fabricate an implementation — preflight will mark them as
+*not implemented* until an adapter ships, and runtime will skip past
+them to the next implemented provider.
+
+**Hard rule.** The settings file rejects any payload that contains
+credential-shaped keys (`api_key`, `secret`, `token`, ...) so a real
+key cannot accidentally be persisted next to the configuration. Only
+`*_env_var` fields — which hold the *names* of env vars — are
+permitted.
+
+**Where you see the resolved order.**
+
+- **Preflight:** `python scaffold/preflight.py` (or
+  `run_one_go.py preflight`) prints a `data_providers` line showing
+  the configured order, which row was chosen, and the fallback reason
+  (e.g. *"alpaca credentials missing"*). Key values are never
+  printed.
+- **Generated YAML:** every run synthesizes a temporary config that
+  contains a `data_vendors._resolution` block with the order, the
+  chosen provider, and the env-var *names* (no values).
+- **Reports:** the per-ticker JSON sidecar inherits the `data_vendors`
+  block, so a downstream tool can identify which provider fed the
+  numbers.
 
 ### Trading Decision Layer (read-only research planner)
 

@@ -28,6 +28,7 @@ read-only mode; order placement is disabled in code and config.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -82,8 +83,24 @@ def _build_yaml(
     trading_decision: dict | None = None,
     language: str = "English",
     language_guard_mode: str = "warn",
+    data_provider_order: list[dict] | None = None,
+    chosen_provider: dict | None = None,
 ) -> dict:
-    """Synthesize a YAML config dict from CLI flags."""
+    """Synthesize a YAML config dict from CLI flags.
+
+    ``data_provider_order`` and ``chosen_provider`` come from
+    ``settings.resolve_data_provider_order`` /
+    ``settings.chosen_data_provider``. When provided they drive the
+    ``data_vendors.core_stock_apis`` value and add a redacted
+    ``data_vendors._resolution`` block (env-var *names* only, never
+    values) so generated reports can echo which provider was used and
+    why.
+    """
+    if data_provider_order is not None:
+        core_stock_apis = user_settings.core_stock_apis_string(data_provider_order)
+    else:
+        core_stock_apis = "alpaca,yfinance" if use_alpaca_data else "yfinance"
+
     cfg: dict = {
         "run": {
             "tickers": tickers,
@@ -99,7 +116,7 @@ def _build_yaml(
         },
         "debate": {"max_debate_rounds": 1, "max_risk_discuss_rounds": 1},
         "data_vendors": {
-            "core_stock_apis": "alpaca,yfinance" if use_alpaca_data else "yfinance",
+            "core_stock_apis": core_stock_apis,
             "technical_indicators": "yfinance",
             "fundamental_data": "yfinance",
             "news_data": "yfinance",
@@ -109,11 +126,31 @@ def _build_yaml(
         "language_guard": {"mode": language_guard_mode},
         "custom_agents": {"enabled": custom_roles},
     }
+    if data_provider_order is not None:
+        cfg["data_vendors"]["_resolution"] = {
+            "order": [
+                {
+                    "name": r["name"],
+                    "type": r["type"],
+                    "enabled": r["enabled"],
+                    "priority": r["priority"],
+                    "implemented": r["implemented"],
+                    "credentials_present": r["credentials_present"],
+                    "source": r.get("source", "user"),
+                    "api_key_env_var": r.get("api_key_env_var", ""),
+                    "api_secret_env_var": r.get("api_secret_env_var", ""),
+                }
+                for r in data_provider_order
+            ],
+            "chosen": chosen_provider or {},
+        }
     if trading_decision:
         cfg["trading_decision"] = trading_decision
     if backend_url:
         cfg["llm"]["backend_url"] = backend_url
-    if use_alpaca_data:
+    chosen_type = (chosen_provider or {}).get("used") if chosen_provider else None
+    alpaca_in_use = use_alpaca_data or chosen_type == "alpaca"
+    if alpaca_in_use:
         cfg["alpaca"] = {
             "enabled": True,
             "mode": "live",
@@ -124,6 +161,18 @@ def _build_yaml(
             "allow_order_placement": False,
         }
     return cfg
+
+
+def _resolve_data_providers() -> tuple[list[dict], dict]:
+    """Compute provider order + chosen provider from saved Settings.
+
+    Returns ``(order, chosen)``. Both are safe to embed in generated
+    YAML — neither contains secret values, only env-var *names*.
+    """
+    saved = user_settings.load_settings()
+    order = user_settings.resolve_data_provider_order(saved)
+    chosen = user_settings.chosen_data_provider(order)
+    return order, chosen
 
 
 def _write_temp_config(cfg: dict) -> Path:
@@ -280,6 +329,7 @@ def cmd_quote(args: argparse.Namespace) -> int:
 
 
 def cmd_single(args: argparse.Namespace) -> int:
+    order, chosen = _resolve_data_providers()
     cfg = _build_yaml(
         tickers=[args.ticker.upper()],
         trade_date=args.trade_date,
@@ -294,6 +344,8 @@ def cmd_single(args: argparse.Namespace) -> int:
         trading_decision=_trading_decision_block_from_args(args),
         language=getattr(args, "language", "English"),
         language_guard_mode=getattr(args, "language_guard", "warn"),
+        data_provider_order=order,
+        chosen_provider=chosen,
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -303,6 +355,7 @@ def cmd_multi(args: argparse.Namespace) -> int:
     if not tickers:
         print("[one-go] No tickers provided.", file=sys.stderr)
         return 2
+    order, chosen = _resolve_data_providers()
     cfg = _build_yaml(
         tickers=tickers,
         trade_date=args.trade_date,
@@ -317,11 +370,14 @@ def cmd_multi(args: argparse.Namespace) -> int:
         trading_decision=_trading_decision_block_from_args(args),
         language=getattr(args, "language", "English"),
         language_guard_mode=getattr(args, "language_guard", "warn"),
+        data_provider_order=order,
+        chosen_provider=chosen,
     )
     return _run_with_yaml(cfg, args.dry_run)
 
 
 def cmd_portfolio(args: argparse.Namespace) -> int:
+    order, chosen = _resolve_data_providers()
     cfg = _build_yaml(
         tickers=["AAPL"],  # placeholder; portfolio_to_docx overrides per ticker
         trade_date=args.trade_date,
@@ -336,6 +392,8 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         trading_decision=_trading_decision_block_from_args(args),
         language=getattr(args, "language", "English"),
         language_guard_mode=getattr(args, "language_guard", "warn"),
+        data_provider_order=order,
+        chosen_provider=chosen,
     )
     base_yaml = _write_temp_config(cfg)
     try:
@@ -370,6 +428,7 @@ def cmd_retirement(args: argparse.Namespace) -> int:
             user_settings.load_settings()
         )
     print(f"[one-go] retirement-fund batch: {tickers}")
+    order, chosen = _resolve_data_providers()
     cfg = _build_yaml(
         tickers=tickers,
         trade_date=args.trade_date,
@@ -387,6 +446,8 @@ def cmd_retirement(args: argparse.Namespace) -> int:
         trading_decision=_trading_decision_block_from_args(args),
         language=getattr(args, "language", "English"),
         language_guard_mode=getattr(args, "language_guard", "warn"),
+        data_provider_order=order,
+        chosen_provider=chosen,
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -495,6 +556,137 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return web_app.main(forwarded)
 
 
+def cmd_reports(args: argparse.Namespace) -> int:
+    """Report library — list / export / clean.
+
+    All paths are resolved relative to ``--runs-dir`` (default
+    ``scaffold/runs``); callers cannot reach outside it. Destructive
+    actions require ``--yes``.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import report_library as rl  # type: ignore[import-not-found]
+
+    runs_dir = Path(args.runs_dir).resolve()
+    uploads_dir = (
+        Path(args.uploads_dir).resolve() if getattr(args, "uploads_dir", None)
+        else SCAFFOLD / "uploads"
+    )
+    sub = args.reports_command
+
+    if sub == "list":
+        records = rl.discover_runs(runs_dir)
+        if args.json:
+            print(json.dumps([r.to_dict() for r in records], indent=2,
+                             default=str))
+            return 0
+        if not records:
+            print(f"[reports] no reports under {runs_dir}")
+            return 0
+        # Compact tabular print.
+        header = (
+            f"{'KEEP':<5}{'TICKER/FUND':<14}{'MODE':<10}{'DATE':<12}"
+            f"{'SIGNAL':<8}{'CONF':<6}{'DUR':<8}{'PRIMARY'}"
+        )
+        print(header)
+        print("-" * len(header))
+        for r in records:
+            label = (r.ticker or r.fund_name or "—")[:13]
+            sig = (r.signal or "")[:7]
+            conf = (f"{r.confidence:.0f}" if r.confidence is not None
+                    else "")[:5]
+            dur = (f"{r.duration_seconds:.0f}s" if r.duration_seconds
+                   is not None else "")[:7]
+            print(
+                f"{'★' if r.kept else ' ':<5}{label:<14}"
+                f"{(r.mode or '')[:9]:<10}{(r.trade_date or '')[:11]:<12}"
+                f"{sig:<8}{conf:<6}{dur:<8}{r.primary_path or ''}"
+            )
+        return 0
+
+    if sub == "export":
+        records = rl.discover_runs(runs_dir)
+        if args.kept_only:
+            records = [r for r in records if r.kept]
+        if args.runs:
+            wanted = set(args.runs)
+            records = [r for r in records if r.primary_path in wanted]
+        if not records:
+            print("[reports] nothing to export — no matching reports",
+                  file=sys.stderr)
+            return 1
+        dest = Path(args.xlsx).expanduser()
+        if not dest.suffix:
+            dest = dest.with_suffix(".xlsx")
+        if dest.suffix.lower() != ".xlsx":
+            print("[reports] --xlsx must end in .xlsx", file=sys.stderr)
+            return 2
+        try:
+            written = rl.export_xlsx(records, dest, runs_dir=runs_dir)
+        except RuntimeError as exc:
+            print(f"[reports] {exc}", file=sys.stderr)
+            return 3
+        print(
+            f"[reports] wrote {written} ({len(records)} run(s), "
+            "sheets: Summary, Risks, Files, Runs)"
+        )
+        return 0
+
+    if sub == "keep":
+        rl.mark_kept(runs_dir, args.runs, kept=True)
+        print(f"[reports] marked {len(args.runs)} run(s) as kept")
+        return 0
+
+    if sub == "unkeep":
+        rl.mark_kept(runs_dir, args.runs, kept=False)
+        print(f"[reports] cleared 'kept' on {len(args.runs)} run(s)")
+        return 0
+
+    if sub == "delete":
+        if not args.yes:
+            print("[reports] refused — pass --yes to confirm",
+                  file=sys.stderr)
+            return 2
+        result = rl.delete_runs(args.runs, runs_dir)
+        print(
+            f"[reports] deleted {len(result['deleted'])} file(s); "
+            f"skipped {len(result['skipped_kept'])} kept; "
+            f"{len(result['errors'])} error(s)"
+        )
+        return 0 if not result["errors"] else 1
+
+    if sub == "clean":
+        if not args.yes:
+            print("[reports] refused — pass --yes to confirm",
+                  file=sys.stderr)
+            return 2
+        summary = {"runs": {"deleted": [], "errors": []},
+                   "uploads": {"deleted": [], "errors": []},
+                   "logs": {"deleted": [], "errors": []}}
+        if args.unkept or args.all:
+            summary["runs"] = rl.clean_unkept(runs_dir)
+        if args.uploads or args.all:
+            summary["uploads"] = rl.clean_uploads(
+                uploads_dir, older_than_days=args.older_than_days,
+            )
+        if args.logs or args.all:
+            summary["logs"] = rl.clean_web_logs(
+                runs_dir, older_than_days=args.older_than_days,
+            )
+        if not (args.unkept or args.uploads or args.logs or args.all):
+            print("[reports] nothing to do — pass at least one of "
+                  "--unkept / --uploads / --logs / --all", file=sys.stderr)
+            return 2
+        for label, payload in summary.items():
+            print(
+                f"[reports] {label}: {len(payload.get('deleted') or [])} "
+                f"removed, {len(payload.get('errors') or [])} error(s)"
+            )
+        return 0
+
+    print(f"[reports] unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
 def cmd_test(_: argparse.Namespace) -> int:
     target = [
         "tests/test_scaffold_custom_agents.py",
@@ -593,6 +785,77 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
+    p_rep = sub.add_parser(
+        "reports",
+        help="Report library — list / export to Excel / clean / keep.",
+    )
+    p_rep.add_argument(
+        "--runs-dir", default=str(SCAFFOLD / "runs"),
+        help="Where to discover reports. Default: scaffold/runs.",
+    )
+    p_rep.add_argument(
+        "--uploads-dir", default=str(SCAFFOLD / "uploads"),
+        help="User-upload directory (used by `clean --uploads`). "
+             "Default: scaffold/uploads.",
+    )
+    rep_sub = p_rep.add_subparsers(dest="reports_command", required=True)
+
+    rl_list = rep_sub.add_parser(
+        "list", help="List discovered runs newest-first.",
+    )
+    rl_list.add_argument("--json", action="store_true",
+                         help="Emit JSON instead of a table.")
+
+    rl_export = rep_sub.add_parser(
+        "export",
+        help="Combine reports into an Excel workbook with key insights.",
+    )
+    rl_export.add_argument("--xlsx", required=True,
+                           help="Destination .xlsx path.")
+    rl_export.add_argument("--kept-only", action="store_true",
+                           help="Only export runs marked as kept.")
+    rl_export.add_argument(
+        "--runs", nargs="*", default=[],
+        help="Optional: subset of run primary paths "
+             "(as shown by `reports list`).",
+    )
+
+    rl_keep = rep_sub.add_parser("keep", help="Mark runs as kept (saved).")
+    rl_keep.add_argument("runs", nargs="+",
+                         help="Primary paths of runs to keep.")
+
+    rl_unkeep = rep_sub.add_parser(
+        "unkeep", help="Clear the 'kept' mark on runs.")
+    rl_unkeep.add_argument("runs", nargs="+",
+                           help="Primary paths of runs to unkeep.")
+
+    rl_delete = rep_sub.add_parser(
+        "delete",
+        help="Delete the listed runs (refuses kept runs unless unkept first).",
+    )
+    rl_delete.add_argument("runs", nargs="+",
+                           help="Primary paths of runs to delete.")
+    rl_delete.add_argument("--yes", action="store_true",
+                           help="Confirm destructive action.")
+
+    rl_clean = rep_sub.add_parser(
+        "clean",
+        help="Bulk cleanup: unkept reports, uploads, web log files.",
+    )
+    rl_clean.add_argument("--unkept", action="store_true",
+                          help="Delete every report not marked kept.")
+    rl_clean.add_argument("--uploads", action="store_true",
+                          help="Empty scaffold/uploads (preserves dotfiles).")
+    rl_clean.add_argument("--logs", action="store_true",
+                          help="Empty scaffold/runs/_web_logs.")
+    rl_clean.add_argument("--all", action="store_true",
+                          help="Equivalent to --unkept --uploads --logs.")
+    rl_clean.add_argument("--older-than-days", type=int, default=0,
+                          help="Restrict --uploads/--logs to files older "
+                               "than N days. Default: 0 (no restriction).")
+    rl_clean.add_argument("--yes", action="store_true",
+                          help="Confirm destructive action.")
+
     p_ui = sub.add_parser(
         "ui",
         help="Launch the local browser UI (loopback only — no order placement).",
@@ -647,6 +910,7 @@ def main(argv: list[str] | None = None) -> int:
         "test": cmd_test,
         "preflight": cmd_preflight,
         "ui": cmd_ui,
+        "reports": cmd_reports,
     }
     handler = handlers.get(args.command)
     if handler is None:
