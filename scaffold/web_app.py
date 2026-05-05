@@ -1029,6 +1029,10 @@ def list_reports(runs_dir: Path = RUNS_DIR, limit: int = 200) -> list[dict]:
         if rel.parts and rel.parts[0] == "_web_logs":
             continue
         stat = path.stat()
+        # ``foo.raw.md`` is the un-cleaned debug sidecar emitted by the
+        # report cleaner. Mark it so the UI can render it as a
+        # secondary/raw entry rather than the primary report.
+        is_raw = path.name.endswith(".raw.md")
         items.append((
             stat.st_mtime,
             {
@@ -1038,6 +1042,7 @@ def list_reports(runs_dir: Path = RUNS_DIR, limit: int = 200) -> list[dict]:
                 "mtime": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
                                   .strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "ext": path.suffix.lower().lstrip("."),
+                "raw": is_raw,
             },
         ))
     items.sort(key=lambda kv: kv[0], reverse=True)
@@ -1886,9 +1891,13 @@ async function refreshReports() {
       ? `<a href="/reports/view/${encodeURIComponent(rpt.rel)}">view</a>`
       : '—';
     const dl = `<a href="/reports/raw/${encodeURIComponent(rpt.rel)}">download</a>`;
-    return `<tr>
+    // Cleaned (.md) reports are the default view; the un-cleaned
+    // ``.raw.md`` sidecar is shown as a debug link only.
+    const typeLabel = rpt.raw ? 'md (raw)' : rpt.ext;
+    const rowClass = rpt.raw ? ' class="raw-report"' : '';
+    return `<tr${rowClass}>
       <td>${escapeHTML(rpt.rel)}</td>
-      <td>${rpt.ext}</td>
+      <td>${typeLabel}</td>
       <td>${formatBytes(rpt.size)}</td>
       <td>${rpt.mtime}</td>
       <td>${view} · ${dl}</td>

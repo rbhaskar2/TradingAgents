@@ -49,6 +49,7 @@ from language_guard import (  # noqa: E402
     GuardConfig,
     apply_guard,
 )
+from report_cleaner import clean_report  # noqa: E402
 from trading_decision import (  # noqa: E402
     DecisionConfig,
     build_trade_plan,
@@ -81,6 +82,12 @@ class RunSpec:
     # English-only language guard configuration. Defaults to ``warn`` mode
     # so non-English output is flagged but never silently corrupts a run.
     language_guard: GuardConfig
+    # Report-cleaning post-processing. When True, strips internal/debug
+    # sections, de-duplicates repeated headings, repairs broken Markdown
+    # tables, and injects a Decision Summary card at the top of the
+    # report. The raw, unprocessed Markdown is preserved as a sidecar
+    # ``*.raw.md`` file for debugging.
+    report_cleaning: bool
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -179,6 +186,12 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         )
     lang_guard_cfg = GuardConfig.from_env_and_yaml(lang_block)
 
+    # Report cleaner toggle. Default ON — the cleaner is conservative
+    # and only adds value (Decision Summary card, dedupe, internal
+    # section removal). Users can set ``report_cleaning: false`` in
+    # their YAML or pass ``--raw-report`` on the CLI to disable it.
+    report_cleaning_enabled = bool(yaml_cfg.get("report_cleaning", True))
+
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
         trade_date=str(run.get("trade_date", "2024-05-10")),
@@ -193,6 +206,7 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         trading_decision_enabled=td_enabled,
         trading_decision_config=td_cfg,
         language_guard=lang_guard_cfg,
+        report_cleaning=report_cleaning_enabled,
     )
     return cfg, spec
 
@@ -584,12 +598,20 @@ def _render_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def run(config_path: Path, dry_run: bool = False) -> int:
+def run(
+    config_path: Path,
+    dry_run: bool = False,
+    raw_report: bool = False,
+) -> int:
     load_dotenv(REPO_ROOT / ".env")
     with open(config_path) as f:
         yaml_cfg = yaml.safe_load(f) or {}
 
     cfg, spec = _build_config(yaml_cfg)
+    # CLI ``--raw-report`` overrides the YAML toggle so users can
+    # quickly produce an un-processed report for debugging.
+    if raw_report:
+        spec.report_cleaning = False
 
     if dry_run:
         # Validate config and import only — useful for CI.
@@ -790,6 +812,43 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 reports=reports,
                 decision_summary=decision_summary,
             )
+            if spec.report_cleaning:
+                # Preserve the raw rendering as a sidecar so debugging
+                # is still possible without re-running the agents.
+                raw_md_path = (
+                    spec.output_dir
+                    / f"{ticker}_{spec.trade_date}_{stamp}.raw.md"
+                )
+                try:
+                    with open(raw_md_path, "w") as f:
+                        f.write(md)
+                    print(f"[scaffold] wrote {_display_path(raw_md_path)}")
+                except OSError as exc:
+                    print(
+                        f"[scaffold] could not write raw report sidecar: {exc!r}",
+                        file=sys.stderr,
+                    )
+                try:
+                    cleaned = clean_report(
+                        md,
+                        ticker=ticker,
+                        trade_date=spec.trade_date,
+                        decision=decision_summary.get("decision"),
+                        sections={
+                            k: v for k, v in reports.items()
+                            if isinstance(v, str)
+                        },
+                        trade_plan=trade_plan,
+                    )
+                    md = cleaned.markdown
+                    if cleaned.diagnostics:
+                        for diag in cleaned.diagnostics:
+                            print(f"[scaffold] report_cleaner: {diag}")
+                except Exception as exc:  # noqa: BLE001 — never tank a run
+                    print(
+                        f"[scaffold] report_cleaner failed for {ticker}: {exc!r}",
+                        file=sys.stderr,
+                    )
             with open(out_md, "w") as f:
                 f.write(md)
             print(f"[scaffold] wrote {_display_path(out_md)}")
@@ -814,8 +873,18 @@ def main() -> int:
         action="store_true",
         help="Validate config and library imports, then exit without calling any LLM.",
     )
+    parser.add_argument(
+        "--raw-report",
+        action="store_true",
+        help=(
+            "Disable the report cleaner. The Markdown report is written "
+            "exactly as the upstream renderer produced it (no Decision "
+            "Summary card, no dedupe, internal sections kept). Equivalent "
+            "to setting ``report_cleaning: false`` in YAML."
+        ),
+    )
     args = parser.parse_args()
-    return run(Path(args.config), dry_run=args.dry_run)
+    return run(Path(args.config), dry_run=args.dry_run, raw_report=args.raw_report)
 
 
 if __name__ == "__main__":

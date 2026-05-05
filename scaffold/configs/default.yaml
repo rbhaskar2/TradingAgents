@@ -66,6 +66,15 @@ output_language: "English"
 #   - fail:       abort the run on detection (CI-friendly)
 language_guard:
   mode: "warn"
+
+# Report cleaner — post-processes the rendered Markdown before it is
+# written to disk. Strips internal/debug sections (judge_decision,
+# history, tool calls, ...), de-duplicates repeated headings, repairs
+# broken Markdown tables, and injects a top-of-report Decision Summary
+# card so the actionable signal is not buried. The raw, un-processed
+# Markdown is preserved as a sidecar ``*.raw.md`` file. Pass
+# ``--raw-report`` on the CLI to disable for a single run.
+report_cleaning: true
   # Optional Ollama overrides for ``translate`` mode. Defaults to the
   # quick-think model and ``llm.backend_url`` from above.
   # ollama_model: "qwen2.5:14b"
