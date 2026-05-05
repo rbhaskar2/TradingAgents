@@ -97,6 +97,14 @@ python scaffold/run_one_go.py portfolio --csv ~/Downloads/positions.csv
 # 8. Curated retirement-fund preset (VTI/VXUS/BND/VOO/QQQ/SCHD/VNQ)
 python scaffold/run_one_go.py retirement
 # or: make retirement
+
+# 9. Retirement Fund Analyzer — deterministic mutual-fund / target-date
+#    roster CSV analysis. NO LLM, NO network, NO orders. Reads a
+#    401(k)-style "available investment options" CSV (Symbol, Fund Name,
+#    Asset Class, Category, 1Y / 3Y / 5Y / 10Y or LOF returns) and writes
+#    Markdown + JSON (+ optional .docx via pandoc).
+python scaffold/run_one_go.py retirement-funds --csv ~/Downloads/retirement_plan_funds.csv
+# or: make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv
 ```
 
 Add `--dry-run` (or use the `*-dry` Make targets) to validate config
@@ -116,6 +124,63 @@ Alpaca is read-only. Educational use only — not financial advice.**
 
 For the full scaffold reference (config schema, custom agents,
 simulation knobs, Alpaca details), see [`scaffold/README.md`](scaffold/README.md).
+
+### Retirement Fund Analyzer
+
+A separate, deterministic mode for analyzing 401(k) / 403(b) mutual-fund
+rosters (NOT for stock picks). Detects CSVs with these columns:
+
+```
+Tier, Symbol, Fund Name, Inception Date, Asset Class, Category,
+Currently Owned, 1 Year %, 3 Year %, 5 Year %, 10 Year/LOF %, Returns As Of
+```
+
+When such a CSV is uploaded, the app does NOT run the stock
+TradingAgents graph. Instead it runs a no-LLM, no-network analyzer
+that:
+
+- Compares funds within the same Asset Class + Category.
+- Scores 1Y / 3Y / 5Y / 10Y or LOF returns with weighting biased
+  toward long-horizon consistency (1Y=10%, 3Y=25%, 5Y=30%, 10Y/LOF=35%).
+- Identifies redundant funds in the same category (one Core Hold +
+  followers).
+- Separates Target-Date funds from core funds (selection by target
+  year, not within-roster ranking).
+- Flags money-market / stable-value / cash-reserve funds as
+  `Cash Only` — never compared against equity or bond funds.
+- Labels each fund: `Buy / Core Hold`, `Hold`, `Reduce / Replace`,
+  or `Cash Only`.
+- Renders Performance, Benchmark / Peer, Allocation, Simplification
+  sections. Fees Analyst and Factor Analyst sections render as
+  `data unavailable` when the CSV does not include expense ratios or
+  return-series data — we never fabricate Morningstar ratings,
+  expense ratios, or external benchmarks.
+
+Outputs land under `scaffold/runs/retirement_fund_analyzer_<stem>_<stamp>.{md,json,docx}`.
+DOCX is only generated if `pandoc` is on PATH.
+
+CLI (Mac / Linux):
+
+```bash
+# Direct subcommand
+python scaffold/run_one_go.py retirement-funds \
+    --csv ~/Downloads/retirement_plan_funds.csv
+
+# Custom output dir, skip DOCX even if pandoc is installed
+python scaffold/run_one_go.py retirement-funds \
+    --csv ~/Downloads/retirement_plan_funds.csv \
+    --output-dir ~/Downloads/rf_runs --no-docx
+
+# Or via Makefile
+make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv
+make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv \
+    OUTPUT_DIR=~/Downloads/rf_runs NO_DOCX=1
+```
+
+Web UI: pick **retirement-funds** from the Mode dropdown, upload the
+CSV, click Submit. The CSV preview detects the roster format
+automatically and offers a one-click switch to Retirement Fund
+Analyzer mode if you uploaded one in another mode.
 
 ## TradingAgents Framework
 

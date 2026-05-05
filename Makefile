@@ -36,6 +36,7 @@ UI_PORT ?= 8765
 UI_HOST ?= 127.0.0.1
 
 .PHONY: help setup test quote single multi portfolio retirement \
+	retirement-funds \
 	single-dry multi-dry portfolio-dry retirement-dry \
 	preflight preflight-net preflight-smoke ui \
 	status clean-runs clean-uploads clean-all secret-scan
@@ -52,6 +53,7 @@ help:
 	@echo "  multi          Multi-ticker report    (TICKERS=...)"
 	@echo "  portfolio      Positions CSV → Word   (CSV=...)"
 	@echo "  retirement     Run retirement preset"
+	@echo "  retirement-funds  Deterministic mutual-fund/target-date analyzer (CSV=...)"
 	@echo "  ui             Launch local browser UI (loopback only)"
 	@echo "  *-dry          Same as above but pass --dry-run"
 	@echo "  status         Repo + runs/uploads disk usage and counts"
@@ -90,6 +92,14 @@ portfolio:
 
 retirement:
 	$(ONEGO) retirement $(COMMON_FLAGS)
+
+# Deterministic retirement-fund roster analyzer (no LLM, no network).
+# Pass CSV=<path>; optional OUTPUT_DIR. Skip DOCX with NO_DOCX=1.
+retirement-funds:
+	@if [ -z "$(CSV)" ]; then echo "CSV=<path> is required"; exit 2; fi
+	$(ONEGO) retirement-funds --csv $(CSV) \
+		$(if $(OUTPUT_DIR),--output-dir $(OUTPUT_DIR),) \
+		$(if $(NO_DOCX),--no-docx,)
 
 single-dry:
 	$(ONEGO) single $(TICKER) $(COMMON_FLAGS) --dry-run

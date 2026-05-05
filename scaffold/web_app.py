@@ -295,7 +295,25 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
     base["symbol_count"] = len(symbols)
     base["row_count"] = row_count
     base["format"] = fmt
+    # If the CSV looks like a retirement-plan roster (Symbol + Asset
+    # Class / Category + period-returns columns), surface that so the
+    # UI can suggest the dedicated Retirement Fund Analyzer mode.
+    base["is_retirement_roster"] = _is_retirement_roster(payload)
     return base
+
+
+def _is_retirement_roster(payload: bytes) -> bool:
+    """Best-effort detector — never raises. Used both by preview_csv and
+    directly by the /api/jobs path to auto-route uploads."""
+    try:
+        # retirement_funds is a sibling module inside scaffold/.
+        import sys as _sys
+        if str(SCAFFOLD) not in _sys.path:
+            _sys.path.insert(0, str(SCAFFOLD))
+        import retirement_funds  # type: ignore[import-not-found]
+        return bool(retirement_funds.detect_retirement_csv(payload))
+    except Exception:
+        return False
 
 
 def validate_trade_date(raw: str) -> str:
@@ -313,7 +331,9 @@ _ALLOWED_PROVIDERS = {
     "ollama", "openai", "anthropic", "google", "deepseek", "openrouter", "xai",
 }
 _ALLOWED_DEPTHS = {"off", "lite", "deep"}
-_ALLOWED_MODES = {"single", "multi", "portfolio", "retirement"}
+_ALLOWED_MODES = {
+    "single", "multi", "portfolio", "retirement", "retirement-funds",
+}
 
 
 def validate_choice(value: str, allowed: Iterable[str], label: str) -> str:
@@ -387,6 +407,19 @@ def build_command(form: dict, *, csv_path: Path | None, output_dir: Path) -> lis
         cmd += ["retirement", *common]
         if tickers:
             cmd += ["--tickers", *tickers]
+    elif mode == "retirement-funds":
+        # Deterministic analyzer — does NOT take provider/depth/model
+        # flags (no LLM is involved). Only --output-dir is forwarded.
+        if csv_path is None:
+            raise ValueError("retirement-funds mode requires a CSV upload")
+        resolved = Path(csv_path).resolve()
+        if not str(resolved).startswith(str(UPLOADS_DIR.resolve())):
+            raise ValueError("csv_path must be inside UPLOADS_DIR")
+        cmd += [
+            "retirement-funds",
+            "--csv", str(resolved),
+            "--output-dir", str(output_dir),
+        ]
     else:  # pragma: no cover — validate_choice already raised
         raise ValueError(f"unsupported mode: {mode}")
 
@@ -843,6 +876,64 @@ def explain_job(job: "Job") -> dict:
                 ],
             })
 
+    # Retirement-fund analyzer: it writes a JSON sidecar named
+    # ``retirement_fund_analyzer_*.json`` next to the Markdown report.
+    # Surface the deterministic summary + per-category leaders so the
+    # "Explain calculations" panel actually has something to show.
+    if job.output_dir.exists():
+        rf_jsons = sorted(
+            job.output_dir.rglob("retirement_fund_analyzer_*.json"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        if rf_jsons:
+            text = _read_text_safe(rf_jsons[0])
+            summary: dict = {}
+            categories: list[dict] = []
+            scores: list[dict] = []
+            if text:
+                try:
+                    data = json.loads(text)
+                    summary = data.get("summary") or {}
+                    cat_list = data.get("categories") or []
+                    for c in cat_list:
+                        if isinstance(c, dict):
+                            categories.append({
+                                "asset_class": c.get("asset_class") or "",
+                                "category": c.get("category") or "",
+                                "leader": c.get("leader") or "",
+                                "members": c.get("members") or [],
+                                "redundancies": c.get("redundancies") or [],
+                            })
+                    sc_list = data.get("scores") or []
+                    for s in sc_list[:50]:
+                        if isinstance(s, dict):
+                            scores.append({
+                                "symbol": s.get("symbol") or "",
+                                "label": s.get("label") or "",
+                                "score": s.get("score"),
+                                "rank": s.get("rank_in_category"),
+                                "size": s.get("category_size"),
+                                "category": s.get("category") or "",
+                            })
+                except (ValueError, TypeError):
+                    pass
+            meta["sections"].append({
+                "title": "Retirement Fund Analyzer",
+                "kind": "retirement_funds",
+                "source_file": str(rf_jsons[0].relative_to(job.output_dir)),
+                "summary": summary,
+                "categories": categories,
+                "scores": scores,
+                "caveats": [
+                    "Deterministic ranking — no LLM, no network.",
+                    "Expense ratios, Morningstar ratings, and external "
+                    "benchmark data are NOT in the source CSV; those "
+                    "sections render as 'data unavailable'.",
+                    "Money-market and target-date funds are scored "
+                    "separately and never compete against equity funds.",
+                ],
+            })
+
     if len(meta["sections"]) <= 1:
         meta["fallback"] = True
         meta["notes"].append(
@@ -1012,6 +1103,7 @@ INDEX_HTML = """<!doctype html>
           <option value=\"multi\" selected>multi — list of tickers</option>
           <option value=\"portfolio\">portfolio — CSV upload</option>
           <option value=\"retirement\">retirement — preset ETF basket</option>
+          <option value=\"retirement-funds\">retirement-funds — mutual-fund roster CSV (no LLM)</option>
         </select>
       </label>
       <label>Depth
@@ -1050,7 +1142,7 @@ INDEX_HTML = """<!doctype html>
       <textarea name=\"tickers\" id=\"tickers\" rows=\"2\" placeholder=\"NVDA AAPL MSFT\"></textarea>
     </label>
 
-    <label class=\"full\" id=\"csv-row\">Positions CSV <span class=\"hint\">(portfolio mode only — max 5 MB)</span>
+    <label class=\"full\" id=\"csv-row\">CSV upload <span class=\"hint\">(portfolio or retirement-funds mode — max 5 MB)</span>
       <input type=\"file\" name=\"csv\" id=\"csv\" accept=\".csv\">
       <p id=\"csv-selected\" class=\"hint csv-selected\" hidden></p>
       <div class=\"row\" style=\"margin-top:6px\">
@@ -1259,6 +1351,16 @@ textarea { resize: vertical; font-family: var(--font-mono); }
 }
 .csv-preview .columns { color: var(--muted); margin-top: 4px; }
 .csv-preview .err { color: var(--fail); }
+.csv-suggest {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px dashed var(--accent);
+  border-radius: 6px;
+  color: var(--ink);
+  background: rgba(78, 163, 255, 0.08);
+}
+.csv-suggest.ok { border-style: solid; color: var(--ok); }
+.csv-suggest button { margin-left: 6px; }
 .explain-panel {
   margin-top: 10px;
   padding: 12px 14px;
@@ -1346,7 +1448,8 @@ const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 function setMode(mode) {
   const csvRow = $('#csv-row');
-  csvRow.style.display = mode === 'portfolio' ? '' : 'none';
+  const csvNeeded = (mode === 'portfolio' || mode === 'retirement-funds');
+  csvRow.style.display = csvNeeded ? '' : 'none';
 }
 $('#mode').addEventListener('change', (e) => setMode(e.target.value));
 setMode($('#mode').value);
@@ -1395,6 +1498,18 @@ async function previewCsv() {
     const more = data.symbol_count > data.symbols.length
       ? ' <span class="hint">+ ' + (data.symbol_count - data.symbols.length) + ' more</span>'
       : '';
+    let suggestion = '';
+    if (data.is_retirement_roster) {
+      const cur = $('#mode').value;
+      if (cur !== 'retirement-funds') {
+        suggestion = '<div class="csv-suggest">' +
+          'This looks like a retirement-plan fund roster. ' +
+          '<button type="button" class="link" id="csv-suggest-btn">Switch to Retirement Fund Analyzer</button>' +
+          '</div>';
+      } else {
+        suggestion = '<div class="csv-suggest ok">Retirement-plan roster detected — Retirement Fund Analyzer mode is selected.</div>';
+      }
+    }
     out.innerHTML = `
       <h4>${escapeHTML(data.filename || f.name)}</h4>
       <div>Format: <strong>${escapeHTML(data.format)}</strong> ·
@@ -1402,6 +1517,7 @@ async function previewCsv() {
         ${data.symbol_count} symbols · ${data.row_count} rows</div>
       <div class="symbols">First symbols: ${sym || '(none)'}${more}</div>
       <div class="columns">Columns: ${(data.columns || []).map(escapeHTML).join(', ')}</div>
+      ${suggestion}
     `;
   } catch (e) {
     out.innerHTML = '<span class="err">' + escapeHTML(String(e)) + '</span>';
@@ -1426,8 +1542,8 @@ $('#runForm').addEventListener('submit', async (ev) => {
   // also guarantees we read whatever the file input has now — never
   // a stale, previously-uploaded blob.
   const mode = $('#mode').value;
-  if (mode === 'portfolio' && !selectedCsvFile()) {
-    errBox.textContent = 'portfolio mode requires a CSV upload — select a file before submitting';
+  if ((mode === 'portfolio' || mode === 'retirement-funds') && !selectedCsvFile()) {
+    errBox.textContent = mode + ' mode requires a CSV upload — select a file before submitting';
     errBox.hidden = false;
     return;
   }
@@ -1458,6 +1574,12 @@ $('#runForm').addEventListener('submit', async (ev) => {
 document.addEventListener('click', (ev) => {
   if (ev.target && ev.target.id === 'csv-preview-btn') {
     ev.preventDefault();
+    previewCsv();
+  }
+  if (ev.target && ev.target.id === 'csv-suggest-btn') {
+    ev.preventDefault();
+    $('#mode').value = 'retirement-funds';
+    setMode('retirement-funds');
     previewCsv();
   }
 });
@@ -1549,6 +1671,30 @@ function explainHTML(meta) {
         <div>Included: ${s.included_count} · Excluded: ${s.excluded_count}</div>
         ${incRows ? '<table><thead><tr><th>ticker</th><th>reason</th><th>value</th><th>%</th></tr></thead><tbody>' + incRows + '</tbody></table>' : ''}
         ${excRows ? '<details><summary>excluded (first 20)</summary><table><thead><tr><th>raw</th><th>reason</th></tr></thead><tbody>' + excRows + '</tbody></table></details>' : ''}
+        ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
+      </section>`;
+    }
+    if (s.kind === 'retirement_funds') {
+      const sm = s.summary || {};
+      const sumRows = Object.keys(sm).map(k =>
+        `<div class="k">${escapeHTML(k)}</div><div class="v">${escapeHTML(String(sm[k]))}</div>`
+      ).join('');
+      const catRows = (s.categories || []).map(c =>
+        `<tr><td>${escapeHTML(c.asset_class)}</td><td>${escapeHTML(c.category)}</td>
+         <td>${escapeHTML(c.leader || '—')}</td>
+         <td>${(c.members || []).map(escapeHTML).join(', ')}</td></tr>`
+      ).join('');
+      const scoreRows = (s.scores || []).map(r =>
+        `<tr><td>${escapeHTML(r.symbol)}</td><td>${escapeHTML(r.label)}</td>
+         <td>${escapeHTML(String(r.score == null ? '—' : Number(r.score).toFixed(2)))}</td>
+         <td>${escapeHTML(String(r.rank || '—'))}/${escapeHTML(String(r.size || '—'))}</td>
+         <td>${escapeHTML(r.category)}</td></tr>`
+      ).join('');
+      return `<section><h4>${escapeHTML(s.title)}</h4>
+        <div>Source: <code>${escapeHTML(s.source_file || '')}</code></div>
+        <div class="kv">${sumRows || '<div class="k">summary</div><div class="v">(none)</div>'}</div>
+        ${catRows ? '<details open><summary>Within-roster categories</summary><table><thead><tr><th>asset class</th><th>category</th><th>leader</th><th>members</th></tr></thead><tbody>' + catRows + '</tbody></table></details>' : ''}
+        ${scoreRows ? '<details><summary>Per-fund scores (first 50)</summary><table><thead><tr><th>symbol</th><th>label</th><th>score</th><th>rank</th><th>category</th></tr></thead><tbody>' + scoreRows + '</tbody></table></details>' : ''}
         ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
       </section>`;
     }
@@ -2178,10 +2324,10 @@ def build_job_from_form(form: dict) -> Job:
     tickers = parse_tickers(raw_tickers) if raw_tickers else []
 
     csv_path: Path | None = None
-    if mode == "portfolio":
+    if mode in ("portfolio", "retirement-funds"):
         csv_field = form.get("csv")
         if not (isinstance(csv_field, tuple) and csv_field[1]):
-            raise ValueError("portfolio mode requires a CSV upload")
+            raise ValueError(f"{mode} mode requires a CSV upload")
         original_name, payload = csv_field
         if len(payload) > MAX_UPLOAD_BYTES:
             raise ValueError("uploaded CSV exceeds 5 MB limit")

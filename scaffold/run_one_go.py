@@ -5,14 +5,15 @@ and `scaffold/alpaca_quote.py` CLIs behind a single subcommand interface
 so the whole app can be exercised with one command.
 
 Subcommands:
-  setup       Print a checklist of what to install / configure on macOS.
-  quote       Fetch a live Alpaca NBBO quote for one or more tickers.
-  single      Run the full agent graph for one ticker.
-  multi       Run the full agent graph for several tickers.
-  portfolio   Read a Fidelity-like positions CSV and emit a Word doc.
-  retirement  Run a curated retirement-fund ticker list as a multi run.
-  ui          Launch the local browser UI (loopback only).
-  test        Run the scaffold unit tests (offline, no LLM, no network).
+  setup              Print a checklist of what to install / configure on macOS.
+  quote              Fetch a live Alpaca NBBO quote for one or more tickers.
+  single             Run the full agent graph for one ticker.
+  multi              Run the full agent graph for several tickers.
+  portfolio          Read a Fidelity-like positions CSV and emit a Word doc.
+  retirement         Run a curated retirement-fund ticker list as a multi run.
+  retirement-funds   Deterministic mutual-fund / target-date roster analysis.
+  ui                 Launch the local browser UI (loopback only).
+  test               Run the scaffold unit tests (offline, no LLM, no network).
 
 All subcommands accept ``--dry-run`` (where applicable) and synthesize a
 temporary YAML config on the fly so the user does not have to hand-edit
@@ -290,6 +291,42 @@ def cmd_retirement(args: argparse.Namespace) -> int:
     return _run_with_yaml(cfg, args.dry_run)
 
 
+def cmd_retirement_funds(args: argparse.Namespace) -> int:
+    """Deterministic retirement-fund roster analysis.
+
+    Unlike ``cmd_retirement`` (which runs the stock TradingAgents graph
+    on a curated ETF basket), this subcommand runs a no-LLM, no-network
+    analyzer over a 401(k)-style mutual-fund roster CSV. The output is
+    Markdown + JSON (+ optional .docx if pandoc is available) under
+    ``--output-dir``.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import retirement_funds  # type: ignore[import-not-found]
+
+    csv_path = Path(args.csv).expanduser().resolve()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    print(f"[one-go] retirement-funds analyzer on {csv_path}")
+    try:
+        result = retirement_funds.run_cli(
+            csv_path, out_dir,
+            docx=not args.no_docx,
+            title=args.title,
+        )
+    except FileNotFoundError as exc:
+        print(f"[one-go] {exc}", file=sys.stderr)
+        return 2
+    print(f"[one-go] markdown: {result['md_path']}")
+    print(f"[one-go] json:     {result['json_path']}")
+    if result.get("docx_path"):
+        print(f"[one-go] docx:     {result['docx_path']}")
+    else:
+        print("[one-go] docx:     (pandoc unavailable; skipped)")
+    print(f"[one-go] summary:  {result['summary']}")
+    for w in result.get("warnings", []):
+        print(f"[one-go] warn:     {w}")
+    return 0
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     # Delegate to scaffold/preflight.py via its argv-style main() so
     # behaviour, exit codes, and JSON shape match the standalone CLI.
@@ -374,6 +411,20 @@ def build_parser() -> argparse.ArgumentParser:
                        help=f"Override the preset (default: {RETIREMENT_PRESET}).")
     _add_common_run_flags(p_ret)
 
+    p_rf = sub.add_parser(
+        "retirement-funds",
+        help="Deterministic retirement-fund roster CSV analysis (no LLM).",
+    )
+    p_rf.add_argument("--csv", required=True,
+                      help="Path to retirement_plan_funds.csv.")
+    p_rf.add_argument("--output-dir", default=str(SCAFFOLD / "runs"),
+                      help="Where to write Markdown / JSON / DOCX outputs.")
+    p_rf.add_argument("--no-docx", action="store_true",
+                      help="Skip the optional Word-doc render even if pandoc "
+                           "is installed.")
+    p_rf.add_argument("--title", default=None,
+                      help="Override the Markdown report title.")
+
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
     p_ui = sub.add_parser(
@@ -414,6 +465,7 @@ def main(argv: list[str] | None = None) -> int:
         "multi": cmd_multi,
         "portfolio": cmd_portfolio,
         "retirement": cmd_retirement,
+        "retirement-funds": cmd_retirement_funds,
         "test": cmd_test,
         "preflight": cmd_preflight,
         "ui": cmd_ui,
