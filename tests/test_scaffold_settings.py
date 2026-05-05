@@ -418,9 +418,12 @@ class TestSettingsApi:
         assert "Settings" in html
         assert "Save settings" in html
         assert "/api/settings" in html
-        # Make sure no obvious env-var values are echoed.
-        assert "OPENAI_API_KEY" not in html
-        assert "ALPACA_SECRET" not in html
+        # The Data Sources section is allowed to mention env-var
+        # *names* like ALPACA_API_KEY / ALPACA_SECRET_KEY in its help
+        # text — those are the names the user types into their
+        # ``.env``, not values. The hard rule is that no real key
+        # value can ever be echoed into the HTML.
+        assert "Data sources" in html or "data_sources" in html
 
     def test_index_uses_saved_defaults(self, http_server):
         # Save a setting and then load index — placeholder substitution

@@ -392,6 +392,99 @@ def check_alpaca_cli() -> CheckResult:
     return _result("alpaca_cli", WARN, f"{path.name} missing", path=str(path))
 
 
+def check_data_providers(
+    settings_loader: Callable[[], Any] | None = None,
+    env: dict[str, str] | None = None,
+) -> CheckResult:
+    """Surface the resolved data-provider order from saved Settings.
+
+    OK   — at least one implemented provider is usable.
+    WARN — alpaca configured but creds missing → fall back to yahoo,
+           or a custom row is configured but no adapter exists.
+    FAIL — no usable provider in the resolved order.
+
+    Key *values* are never read or echoed; only env-var *names* and a
+    boolean ``credentials_present`` flag are emitted.
+    """
+    try:
+        sys.path.insert(0, str(SCAFFOLD))
+        import settings as user_settings  # noqa: WPS433
+    except Exception as exc:
+        return _result(
+            "data_providers",
+            FAIL,
+            f"failed to import scaffold/settings.py: {exc}",
+        )
+    loader = settings_loader or user_settings.load_settings
+    saved = loader()
+    order = user_settings.resolve_data_provider_order(saved, env=env)
+    chosen = user_settings.chosen_data_provider(order)
+
+    summary_rows: list[dict[str, Any]] = []
+    issues: list[str] = []
+    has_implemented_usable = False
+    for r in order:
+        if not r.get("enabled"):
+            issues.append(f"{r['name']}: disabled")
+            summary_rows.append({**r, "status": "disabled"})
+            continue
+        if not r.get("implemented"):
+            issues.append(f"{r['name']}: not implemented (no adapter)")
+            summary_rows.append({**r, "status": "not_implemented"})
+            continue
+        if r["type"] == "alpaca" and not r.get("credentials_present"):
+            issues.append(
+                f"{r['name']}: alpaca creds missing "
+                f"({r.get('api_key_env_var') or 'ALPACA_API_KEY'}/"
+                f"{r.get('api_secret_env_var') or 'ALPACA_SECRET_KEY'})"
+            )
+            summary_rows.append({**r, "status": "creds_missing"})
+            continue
+        has_implemented_usable = True
+        summary_rows.append({**r, "status": "ready"})
+
+    detail: dict[str, Any] = {
+        "order": [
+            {
+                "name": r["name"], "type": r["type"], "enabled": r["enabled"],
+                "priority": r["priority"], "implemented": r["implemented"],
+                "credentials_present": r["credentials_present"],
+                "api_key_env_var": r.get("api_key_env_var", ""),
+                "api_secret_env_var": r.get("api_secret_env_var", ""),
+                "source": r.get("source", "user"),
+                "status": r.get("status") or "ready",
+            }
+            for r in summary_rows
+        ],
+        "chosen": chosen,
+        "issues": issues,
+    }
+
+    short = " → ".join(r["name"] for r in order if r.get("enabled")) or "(none)"
+    if not has_implemented_usable:
+        return _result(
+            "data_providers",
+            FAIL,
+            f"no usable data provider; order: {short}",
+            **detail,
+        )
+    if issues:
+        return _result(
+            "data_providers",
+            WARN,
+            f"order: {short}; chose {chosen.get('used') or 'none'}"
+            + (f" (fallback: {chosen.get('fallback_reason')})"
+               if chosen.get("fallback_reason") else ""),
+            **detail,
+        )
+    return _result(
+        "data_providers",
+        OK,
+        f"order: {short}; chose {chosen.get('used')}",
+        **detail,
+    )
+
+
 def check_pandoc(which: Callable[[str], str | None] | None = None) -> CheckResult:
     look = which or shutil.which
     found = look("pandoc")
@@ -547,6 +640,7 @@ def run_all_checks(*, network: bool, smoke: bool) -> list[CheckResult]:
         check_packages(),
         check_env_file(),
         check_alpaca_cli(),
+        check_data_providers(),
         check_pandoc(),
         check_reports_dir(),
     ]
