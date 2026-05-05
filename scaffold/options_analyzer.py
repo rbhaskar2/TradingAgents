@@ -179,6 +179,11 @@ class CandidateLine:
     distance_otm_pct: float
     days_to_expiration: int
     liquidity_score: int  # 0..100
+    # Composite candidate score (0..100); see _candidate_composite_score.
+    # Annualized yield is intentionally NOT the primary sort key — see
+    # the docstring on _candidate_composite_score for the weighting.
+    composite_score: float = 0.0
+    score_components: dict[str, float] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -509,34 +514,91 @@ def find_atm(chain: OptionsChain,
     return k, call_by_strike[k], put_by_strike[k]
 
 
+# Default coefficient for the ATM straddle expected-move heuristic.
+#
+# Under a *zero-drift, log-normal* (Black-Scholes-Merton) ATM model, the
+# theoretical relationship between the straddle premium and the
+# 1-standard-deviation move is ``straddle ≈ 2 * S * σ * sqrt(t/(2π))``,
+# i.e. ``σ*S*sqrt(t) ≈ straddle * sqrt(π/8) ≈ 0.6267 * straddle``.
+# Equivalently, the straddle is the *mean absolute move* (E|ΔS|) under a
+# normal distribution; that scale factor is ``sqrt(2/π) ≈ 0.79788``.
+#
+# We default to ``sqrt(2/π)`` because it gives a transparent, derivable
+# answer ("the ATM straddle ≈ the expected mean absolute move under a
+# normal-returns model"). The legacy industry rule-of-thumb 0.85 is
+# offered as an explicit alternate method for users who want bug-for-bug
+# parity with chat-room calculators. Neither is a *true* one-sigma bound
+# without volatility/IV input — both are clearly labelled as heuristics
+# in the report.
+EXPECTED_MOVE_COEFF_NORMAL = math.sqrt(2.0 / math.pi)  # ≈ 0.79788456
+EXPECTED_MOVE_COEFF_RULE_OF_THUMB = 0.85
+
+EXPECTED_MOVE_METHODS: dict[str, dict[str, Any]] = {
+    "mean_abs_normal": {
+        "coefficient": EXPECTED_MOVE_COEFF_NORMAL,
+        "label": (
+            "sqrt(2/pi) * (ATM call mid + ATM put mid) — straddle as the "
+            "mean absolute move under a normal-returns model. Heuristic, "
+            "not a true one-sigma bound."
+        ),
+        "formula": "move ≈ sqrt(2/π) * (call_mid + put_mid)",
+    },
+    "rule_of_thumb_85": {
+        "coefficient": EXPECTED_MOVE_COEFF_RULE_OF_THUMB,
+        "label": (
+            "0.85 * (ATM call mid + ATM put mid) — legacy industry "
+            "rule-of-thumb. Heuristic only; no IV/Greeks were used."
+        ),
+        "formula": "move ≈ 0.85 * (call_mid + put_mid)",
+    },
+}
+
+DEFAULT_EXPECTED_MOVE_METHOD = "mean_abs_normal"
+
+
 def expected_move_from_straddle(
     underlying: float | None,
     atm_call: OptionQuote | None,
     atm_put: OptionQuote | None,
     days_to_expiration: int,
+    *,
+    method: str = DEFAULT_EXPECTED_MOVE_METHOD,
 ) -> dict[str, Any] | None:
-    """One-sigma expected move from the ATM straddle mid.
+    """Straddle-implied expected-move heuristic.
 
-    Formula (industry rule-of-thumb): ``move ≈ 0.85 * (call_mid + put_mid)``.
-    The 0.85 factor approximates the ~1-sigma bound of a Black-Scholes
-    straddle for near-the-money, short-dated options. Returns None when
-    any input is missing so the caller can render "data unavailable".
+    The default ``method="mean_abs_normal"`` uses
+    ``sqrt(2/π) * (call_mid + put_mid)``, which equals the *mean absolute
+    move* under a normal-returns model. The alternate
+    ``method="rule_of_thumb_85"`` reproduces the legacy 0.85 chat-room
+    coefficient. Both are clearly labelled as heuristics — no IV / no
+    Greeks / no calibrated model is used.
+
+    Returns ``None`` when any input is missing so the caller can render
+    ``data unavailable`` instead of crashing.
     """
     if (underlying is None or underlying <= 0
             or atm_call is None or atm_put is None
             or atm_call.mid is None or atm_put.mid is None):
         return None
+    spec = EXPECTED_MOVE_METHODS.get(method) or EXPECTED_MOVE_METHODS[
+        DEFAULT_EXPECTED_MOVE_METHOD
+    ]
+    coeff = float(spec["coefficient"])
     straddle = float(atm_call.mid) + float(atm_put.mid)
-    move = 0.85 * straddle
+    move = coeff * straddle
     pct = (move / underlying) * 100.0 if underlying else None
     return {
         "straddle_mid": round(straddle, 4),
+        "coefficient": round(coeff, 6),
         "expected_move_abs": round(move, 4),
         "expected_move_pct": round(pct, 3) if pct is not None else None,
         "lower": round(underlying - move, 4),
         "upper": round(underlying + move, 4),
         "days_to_expiration": days_to_expiration,
-        "method": "0.85 * (ATM call mid + ATM put mid) — industry approximation",
+        "method": method,
+        "formula": spec["formula"],
+        "method_label": spec["label"],
+        "is_heuristic": True,
     }
 
 
@@ -592,6 +654,117 @@ def spread_warnings(q: OptionQuote) -> list[str]:
     return warns
 
 
+def _candidate_composite_score(
+    *,
+    premium_yield_pct: float,
+    annualized_yield_pct: float,
+    distance_otm_pct: float,
+    days_to_expiration: int,
+    liquidity_score_pts: int,
+    spread_pct: float | None,
+    implied_vol: float | None,
+    side: str,
+) -> tuple[float, dict[str, float]]:
+    """Composite, transparent candidate score (0..100).
+
+    Annualized yield is *intentionally* NOT the primary sort key — short
+    DTE contracts trivially produce huge annualized-yield numbers that do
+    not reflect realistic compounding (assignment risk, volatility,
+    transaction costs all rise non-linearly). Instead the score is a
+    weighted blend whose components a reader can audit:
+
+      * liquidity (40%) — composite of OI, volume, bid/ask width.
+      * raw premium yield (15%, capped at 5%) — actual income earned on
+        this contract, not annualized.
+      * moneyness (15%) — sweet spot ~3–10% OTM for both sides.
+      * spread tightness (10%) — penalises wide bid/ask quotes.
+      * DTE preference (10%) — sweet spot 14–60 days; very short DTE is
+        penalised because the annualised number is misleading.
+      * implied-vol context (10%) — small bonus when IV is in a usable
+        20–80% range. Returns the (score, components) tuple so callers
+        can surface "why".
+    """
+    components: dict[str, float] = {}
+
+    # Liquidity (already 0..100). Cap to 100.
+    liq = max(0.0, min(100.0, float(liquidity_score_pts)))
+    components["liquidity"] = round(liq * 0.40, 3)
+
+    # Premium yield, capped at 5% (anything higher is almost certainly
+    # ITM/illiquid/ broken data — don't reward outliers).
+    py = max(0.0, min(5.0, float(premium_yield_pct)))
+    components["premium_yield"] = round((py / 5.0) * 100.0 * 0.15, 3)
+
+    # Moneyness sweet spot. Triangle peak at ~5% OTM for both sides.
+    otm = max(0.0, float(distance_otm_pct))
+    if otm <= 0:
+        moneyness = 0.0
+    elif otm <= 5.0:
+        moneyness = otm / 5.0  # 0 → 1
+    elif otm <= 15.0:
+        moneyness = 1.0 - (otm - 5.0) / 10.0  # 1 → 0
+    else:
+        moneyness = 0.0
+    components["moneyness"] = round(max(0.0, moneyness) * 100.0 * 0.15, 3)
+
+    # Spread tightness.
+    if spread_pct is None:
+        spread_score = 30.0  # neutral when unknown
+    elif spread_pct <= 5.0:
+        spread_score = 100.0
+    elif spread_pct <= 10.0:
+        spread_score = 70.0
+    elif spread_pct <= 20.0:
+        spread_score = 40.0
+    else:
+        spread_score = 10.0
+    components["spread_tightness"] = round(spread_score * 0.10, 3)
+
+    # DTE preference.
+    dte = max(0, int(days_to_expiration))
+    if dte <= 7:
+        dte_score = 30.0  # explicit penalty: short-DTE annualized noise
+    elif dte <= 14:
+        dte_score = 70.0
+    elif dte <= 60:
+        dte_score = 100.0
+    elif dte <= 120:
+        dte_score = 70.0
+    else:
+        dte_score = 40.0
+    components["dte_preference"] = round(dte_score * 0.10, 3)
+
+    # IV context.
+    if implied_vol is None:
+        iv_score = 30.0
+    else:
+        iv_pct = float(implied_vol) * (100.0 if implied_vol < 5.0 else 1.0)
+        if 20.0 <= iv_pct <= 80.0:
+            iv_score = 100.0
+        elif 10.0 <= iv_pct < 20.0 or 80.0 < iv_pct <= 120.0:
+            iv_score = 60.0
+        else:
+            iv_score = 25.0
+    components["iv_context"] = round(iv_score * 0.10, 3)
+
+    # Tiny tie-break weight: annualised yield is *displayed* but only
+    # contributes a small last-place tie-breaker so it cannot dominate
+    # ordering. Capped at 200% annualised.
+    annualized_capped = max(0.0, min(200.0, float(annualized_yield_pct)))
+    tiebreak = (annualized_capped / 200.0) * 0.5  # max 0.5 pts
+    components["annualized_tiebreak"] = round(tiebreak, 3)
+
+    total = round(sum(components.values()), 3)
+    components["total"] = total
+    return total, components
+
+
+def _spread_pct_for(q: OptionQuote) -> float | None:
+    if q.bid is None or q.ask is None or q.mid is None or q.mid <= 0:
+        return None
+    return ((q.ask - q.bid) / q.mid) * 100.0
+
+
 def covered_call_candidates(
     chain: OptionsChain,
     underlying: float,
@@ -630,6 +803,23 @@ def covered_call_candidates(
                 "strike <3% OTM — high assignment probability, "
                 "caps most upside if stock rallies",
             )
+        if days_to_expiration <= 7 and annualized >= 50.0:
+            warnings.append(
+                "very short-dated annualized yield is misleading — "
+                "compounding assumes ideal weekly rolls with no losses, "
+                "which ignores assignment / gap / event risk",
+            )
+        liq = liquidity_score(c, days_to_expiration)
+        comp_score, comp_breakdown = _candidate_composite_score(
+            premium_yield_pct=premium_yield,
+            annualized_yield_pct=annualized,
+            distance_otm_pct=otm_pct,
+            days_to_expiration=days_to_expiration,
+            liquidity_score_pts=liq,
+            spread_pct=_spread_pct_for(c),
+            implied_vol=c.implied_vol,
+            side="call",
+        )
         candidate = CandidateLine(
             strike=c.strike,
             mid=c.mid,
@@ -643,14 +833,18 @@ def covered_call_candidates(
             breakeven=round(underlying - c.mid, 4),
             distance_otm_pct=round(otm_pct, 3),
             days_to_expiration=days_to_expiration,
-            liquidity_score=liquidity_score(c, days_to_expiration),
+            liquidity_score=liq,
+            composite_score=round(comp_score, 3),
+            score_components=comp_breakdown,
             warnings=warnings,
         )
         out.append(candidate)
-    # Rank by (annualized yield, liquidity). Higher is better; ties broken
-    # by lower distance_otm_pct so the most "attainable" strike leads.
+    # Rank by composite score (transparent, weighted blend). Annualized
+    # yield contributes only a small tie-break inside the composite, so
+    # it can no longer dominate ordering. Ties → higher liquidity, then
+    # lower distance_otm_pct.
     out.sort(key=lambda x: (
-        -x.annualized_yield_pct, -x.liquidity_score, x.distance_otm_pct,
+        -x.composite_score, -x.liquidity_score, x.distance_otm_pct,
     ))
     return out[:top_n]
 
@@ -690,6 +884,23 @@ def cash_secured_put_candidates(
                 "strike <3% below spot — elevated assignment risk, be "
                 "willing to own shares at this level",
             )
+        if days_to_expiration <= 7 and annualized >= 50.0:
+            warnings.append(
+                "very short-dated annualized yield is misleading — "
+                "compounding assumes ideal weekly rolls with no losses; "
+                "downside on assignment is full strike-to-zero exposure",
+            )
+        liq = liquidity_score(p, days_to_expiration)
+        comp_score, comp_breakdown = _candidate_composite_score(
+            premium_yield_pct=premium_yield,
+            annualized_yield_pct=annualized,
+            distance_otm_pct=otm_pct,
+            days_to_expiration=days_to_expiration,
+            liquidity_score_pts=liq,
+            spread_pct=_spread_pct_for(p),
+            implied_vol=p.implied_vol,
+            side="put",
+        )
         out.append(CandidateLine(
             strike=p.strike,
             mid=p.mid,
@@ -703,11 +914,13 @@ def cash_secured_put_candidates(
             breakeven=round(p.strike - p.mid, 4),
             distance_otm_pct=round(otm_pct, 3),
             days_to_expiration=days_to_expiration,
-            liquidity_score=liquidity_score(p, days_to_expiration),
+            liquidity_score=liq,
+            composite_score=round(comp_score, 3),
+            score_components=comp_breakdown,
             warnings=warnings,
         ))
     out.sort(key=lambda x: (
-        -x.annualized_yield_pct, -x.liquidity_score, x.distance_otm_pct,
+        -x.composite_score, -x.liquidity_score, x.distance_otm_pct,
     ))
     return out[:top_n]
 
@@ -831,6 +1044,7 @@ def analyze(
     as_of: str | None = None,
     provider: OptionsProvider | None = None,
     top_n: int = 5,
+    expected_move_method: str = DEFAULT_EXPECTED_MOVE_METHOD,
 ) -> AnalysisResult:
     """Top-level orchestrator. Validates inputs, pulls chain, scores.
 
@@ -845,11 +1059,14 @@ def analyze(
     prov = provider or default_provider()
 
     warnings: list[str] = []
+    em_spec = EXPECTED_MOVE_METHODS.get(expected_move_method) or EXPECTED_MOVE_METHODS[
+        DEFAULT_EXPECTED_MOVE_METHOD
+    ]
     notes: list[str] = [
         "Deterministic snapshot — no LLM calls, no order placement.",
         f"Data provider: {getattr(prov, 'name', 'unknown')}.",
-        "Expected-move approximation uses the ATM straddle rule-of-thumb; "
-        "real IV surface / Greeks are not computed.",
+        f"Expected-move heuristic: {em_spec['label']} "
+        "Real IV surface / Greeks are not computed.",
     ]
 
     expirations = prov.list_expirations(t)
@@ -894,6 +1111,7 @@ def analyze(
     if "expected_move" in strats:
         exp_move = expected_move_from_straddle(
             underlying, atm_call, atm_put, dte,
+            method=expected_move_method,
         )
 
     cc: list[CandidateLine] = []
@@ -1103,7 +1321,7 @@ def render_markdown(
             em = result.expected_move
             out.append(f"- Straddle mid: {_fmt_money(em['straddle_mid'])}")
             out.append(
-                f"- One-sigma expected move: "
+                f"- Expected-move heuristic (NOT a true 1σ): "
                 f"±{_fmt_money(em['expected_move_abs'])} "
                 f"(≈ {_fmt_pct(em['expected_move_pct'])})"
             )
@@ -1111,7 +1329,10 @@ def render_markdown(
                 f"- Projected range by expiration: "
                 f"{_fmt_money(em['lower'])} – {_fmt_money(em['upper'])}"
             )
-            out.append(f"- Method: {em['method']}")
+            out.append(f"- Method: `{em.get('method', '?')}` "
+                       f"(coefficient = {em.get('coefficient', '?')})")
+            out.append(f"- Formula: `{em.get('formula', '?')}`")
+            out.append(f"- Notes: {em.get('method_label', '')}")
         for ai in action_items_for("expected_move"):
             out.append(f"> {ai}")
         out.append("")
@@ -1181,8 +1402,11 @@ def render_markdown(
         out.append("")
         out.append(
             "_The rows below are **candidates to review**, not buy "
-            "recommendations. Sorting reflects yield × liquidity, not "
-            "your personal risk tolerance._"
+            "recommendations. Sorting uses a composite **Score** "
+            "(0–100) that blends liquidity, premium yield, moneyness, "
+            "spread tightness, DTE preference, and IV context. "
+            "Annualized yield is **displayed but does not dominate "
+            "ranking** — short-dated annualised numbers are misleading._"
         )
         out.append("")
         for hint_name in ("premium_yield", "breakeven", "annualized_yield",
@@ -1196,14 +1420,15 @@ def render_markdown(
                        "or strategy disabled._")
         else:
             out.append(
-                "| Strike | Mid | OTM% | Prem-Yield | Annualized | "
+                "| Score | Strike | Mid | OTM% | Prem-Yield | Annualized | "
                 "Breakeven | IV | Vol | OI | Liq | Notes |"
             )
-            out.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            out.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             for c in result.covered_calls:
                 notes = "; ".join(c.warnings) if c.warnings else "—"
                 out.append(
-                    f"| {_fmt_money(c.strike)} | {_fmt_money(c.mid)} | "
+                    f"| **{c.composite_score:.1f}** | "
+                    f"{_fmt_money(c.strike)} | {_fmt_money(c.mid)} | "
                     f"{_fmt_pct(c.distance_otm_pct)} | "
                     f"{_fmt_pct(c.premium_yield_pct)} | "
                     f"{_fmt_pct(c.annualized_yield_pct)} | "
@@ -1230,7 +1455,9 @@ def render_markdown(
         out.append(
             "_The rows below are **candidates to review**, not buy "
             "recommendations. Be willing to OWN the stock at the strike "
-            "before treating any row as actionable._"
+            "before treating any row as actionable. Ranking uses the same "
+            "composite Score as the covered-call table; annualized yield "
+            "is shown but does not dominate sort._"
         )
         out.append("")
         for hint_name in ("premium_yield", "breakeven", "annualized_yield",
@@ -1244,14 +1471,15 @@ def render_markdown(
                        "or strategy disabled._")
         else:
             out.append(
-                "| Strike | Mid | OTM% | Prem-Yield | Annualized | "
+                "| Score | Strike | Mid | OTM% | Prem-Yield | Annualized | "
                 "Breakeven | IV | Vol | OI | Liq | Notes |"
             )
-            out.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            out.append("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             for c in result.cash_secured_puts:
                 notes = "; ".join(c.warnings) if c.warnings else "—"
                 out.append(
-                    f"| {_fmt_money(c.strike)} | {_fmt_money(c.mid)} | "
+                    f"| **{c.composite_score:.1f}** | "
+                    f"{_fmt_money(c.strike)} | {_fmt_money(c.mid)} | "
                     f"{_fmt_pct(c.distance_otm_pct)} | "
                     f"{_fmt_pct(c.premium_yield_pct)} | "
                     f"{_fmt_pct(c.annualized_yield_pct)} | "

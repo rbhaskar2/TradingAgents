@@ -150,6 +150,25 @@ def test_missing_price_gates_to_needs_data():
     assert any("No current/reference price" in n for n in plan["risk_manager_notes"])
 
 
+def _structured_simulation(price: float = 100.0) -> dict:
+    """Helper: a Monte Carlo block with valid 1-month percentile bands."""
+    return {
+        "inputs": {"last_price": price, "annual_vol": 0.30},
+        "horizons": {
+            "1_month": {
+                "data_available": True,
+                "trading_days": 21,
+                "scenarios": {"bear": price * 0.9, "base": price, "bull": price * 1.15},
+                "percentiles": {
+                    "p5": price * 0.85, "p25": price * 0.95,
+                    "p50": price, "p75": price * 1.10,
+                    "p95": price * 1.20,
+                },
+            },
+        },
+    }
+
+
 def test_high_confidence_buy_with_good_rr_is_trade_candidate():
     plan = build_trade_plan(
         ticker="AAA",
@@ -157,6 +176,7 @@ def test_high_confidence_buy_with_good_rr_is_trade_candidate():
         reports=_bullish_reports(100.0),
         decision={"signal": "Strong Buy"},
         current_price=100.0,
+        simulation=_structured_simulation(100.0),
         run_date=date(2026, 5, 1),
         config=DecisionConfig(min_reward_risk=1.5),
     )
@@ -166,6 +186,7 @@ def test_high_confidence_buy_with_good_rr_is_trade_candidate():
     assert plan["reward_risk_ratio"] >= 1.5
     assert plan["max_position_pct"] > 0
     assert plan["max_risk_per_trade_pct"] > 0
+    assert plan["risk_reward_status"] == "structured"
 
 
 def test_buy_with_insufficient_reward_risk_demotes_to_watchlist():
@@ -263,6 +284,136 @@ def test_position_and_risk_caps_never_exceed_config():
     )
     assert plan["max_position_pct"] <= 2.5
     assert plan["max_risk_per_trade_pct"] <= 0.4
+
+
+def test_phase0_no_regex_price_extraction_from_reports():
+    """Phase-0 hardening: when no structured price source is provided,
+    the planner MUST NOT mine a number out of agent prose. The plan
+    falls to ``Needs data`` even if the report mentions ``$100`` etc."""
+    plan = build_trade_plan(
+        ticker="REGX",
+        trade_date="2026-05-01",
+        reports={
+            "market_report": "The stock is trading at $123.45 today, lots of volume.",
+            "final_trade_decision": "Strong Buy near $123.45",
+        },
+        decision={"signal": "Strong Buy"},
+        current_price=None,
+        alpaca=None,
+        simulation=None,
+        run_date=date(2026, 5, 1),
+    )
+    assert plan["current_price"] is None
+    assert plan["reference_price_source"] == "none"
+    assert plan["status"] == STATUS_NEEDS_DATA
+    assert plan["entry_zone"] is None
+
+
+def test_phase0_heuristic_rr_demotes_buy_to_watchlist():
+    """Phase-0 hardening: when stop/target come from the default
+    bracket (no simulation, no structured zones), the plan must NOT be
+    a Trade candidate by default — even with high confidence."""
+    plan = build_trade_plan(
+        ticker="HRR",
+        trade_date="2026-05-01",
+        reports=_bullish_reports(100.0),
+        decision={"signal": "Strong Buy"},
+        current_price=100.0,
+        simulation=None,
+        run_date=date(2026, 5, 1),
+        config=DecisionConfig(min_reward_risk=1.5),
+    )
+    assert plan["risk_reward_status"] == "heuristic"
+    assert plan["status"] == STATUS_WATCHLIST
+    assert any("heuristic" in n.lower() for n in plan["risk_manager_notes"])
+
+
+def test_phase0_heuristic_rr_can_be_opted_in():
+    plan = build_trade_plan(
+        ticker="HRR2",
+        trade_date="2026-05-01",
+        reports=_bullish_reports(100.0),
+        decision={"signal": "Strong Buy"},
+        current_price=100.0,
+        simulation=None,
+        run_date=date(2026, 5, 1),
+        config=DecisionConfig(
+            min_reward_risk=1.5, allow_heuristic_rr_for_trade=True,
+        ),
+    )
+    # Caller has explicitly opted in to heuristic R:R for trade
+    # candidacy — gate should NOT demote.
+    assert plan["risk_reward_status"] == "heuristic"
+    assert plan["status"] == STATUS_TRADE
+
+
+def test_phase0_structured_rr_when_simulation_provides_percentiles():
+    plan = build_trade_plan(
+        ticker="SRR",
+        trade_date="2026-05-01",
+        reports=_bullish_reports(100.0),
+        decision={"signal": "Buy"},
+        current_price=100.0,
+        simulation=_structured_simulation(100.0),
+        run_date=date(2026, 5, 1),
+    )
+    assert plan["risk_reward_status"] == "structured"
+
+
+def test_phase0_confidence_is_not_affected_by_verbose_prose():
+    """Phase-0 hardening: confidence is built from structured signals
+    only. A short report and a verbose report with the same structured
+    decision must yield the same confidence."""
+    short_reports = {
+        "market_report": "trend up",
+        "final_trade_decision": "Buy",
+    }
+    verbose_reports = {
+        # Same structural content, just much longer prose. Confidence
+        # MUST NOT increase just because the LLM kept talking.
+        "market_report": ("trend up. " * 200),
+        "fundamentals_report": ("strong buy thesis. " * 200),
+        "investment_plan": ("plan to buy. " * 200),
+        "trader_investment_plan": ("buy. " * 200),
+        "final_trade_decision": ("Buy approved. " * 200),
+    }
+    common_kwargs = dict(
+        ticker="VRB",
+        trade_date="2026-05-01",
+        decision={"signal": "Buy"},
+        current_price=100.0,
+        simulation=_structured_simulation(100.0),
+        run_date=date(2026, 5, 1),
+    )
+    short_plan = build_trade_plan(reports=short_reports, **common_kwargs)
+    verbose_plan = build_trade_plan(reports=verbose_reports, **common_kwargs)
+    assert short_plan["confidence"] == verbose_plan["confidence"]
+    # Components are deterministic and present.
+    assert isinstance(short_plan["confidence_components"], list)
+    assert any("structured" in c for c in short_plan["confidence_components"])
+
+
+def test_phase0_confidence_rewards_structured_inputs():
+    """Removing the structured price should drop confidence on the
+    Watchlist branch (we never reach the Buy branch without a price)."""
+    no_price_plan = build_trade_plan(
+        ticker="NOP",
+        trade_date="2026-05-01",
+        reports={"final_trade_decision": "Watchlist"},
+        decision={"signal": "Watchlist"},
+        current_price=None,
+        run_date=date(2026, 5, 1),
+    )
+    priced_plan = build_trade_plan(
+        ticker="PRI",
+        trade_date="2026-05-01",
+        reports={"final_trade_decision": "Watchlist"},
+        decision={"signal": "Watchlist"},
+        current_price=100.0,
+        simulation=_structured_simulation(100.0),
+        run_date=date(2026, 5, 1),
+    )
+    assert priced_plan["confidence"] > no_price_plan["confidence"]
 
 
 def test_avoid_signal_routes_to_do_not_trade():

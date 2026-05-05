@@ -81,4 +81,5 @@ custom_agents:
     monte_carlo_paths: 2000
     volatility_source: "yfinance"
     include_factor_impacts: true
-    random_seed: 1729
+    # See scaffold/configs/default.yaml for seed-handling notes.
+    random_seed: ticker_date

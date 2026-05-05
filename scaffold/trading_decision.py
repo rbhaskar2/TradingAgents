@@ -110,6 +110,11 @@ class DecisionConfig:
     default_stop_pct: float = 0.06
     # Default target = 2x risk → ratio 2.0 unless agents say otherwise.
     default_target_multiple: float = 2.0
+    # Phase-0 hardening: when stop / target are derived from the
+    # heuristic bracket (no structured agent input), the plan gets
+    # ``risk_reward_status="heuristic"`` and is demoted to Watchlist
+    # unless this flag is True. Default: require structured R:R.
+    allow_heuristic_rr_for_trade: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -134,9 +139,6 @@ class DecisionConfig:
 # Helpers — text mining the agent reports
 # ---------------------------------------------------------------------------
 
-# A loose price pattern. We deliberately avoid grabbing every number in
-# the report — only ones that look like dollar prices.
-_PRICE_RE = re.compile(r"\$\s?(\d{1,5}(?:,\d{3})*(?:\.\d+)?)")
 _BUY_RE = re.compile(r"\bbuy\b", re.IGNORECASE)
 _SELL_RE = re.compile(r"\b(sell|short)\b", re.IGNORECASE)
 _HOLD_RE = re.compile(r"\bhold\b", re.IGNORECASE)
@@ -155,14 +157,11 @@ def _coerce_price(value: Any) -> float | None:
     return f
 
 
-def _first_price_in_text(text: str) -> float | None:
-    """Pick the first dollar-quoted price from a report. Best-effort."""
-    if not text:
-        return None
-    m = _PRICE_RE.search(text)
-    if not m:
-        return None
-    return _coerce_price(m.group(1))
+# Phase-0 hardening: regex-extracted free-text "current price" is no
+# longer a sizing input. We still keep a structured-price coercion for
+# numeric fields produced by the simulation/Alpaca payloads, but the
+# planner refuses to invent an entry/stop/target when the only possible
+# price source is "the first dollar number that appears in agent prose".
 
 
 def _normalize_signal_string(s: Any) -> str:
@@ -350,6 +349,8 @@ def _reward_risk_ratio(
 def _apply_risk_gates(
     cfg: DecisionConfig,
     inp: _RiskInputs,
+    *,
+    rr_structured: bool = False,
 ) -> tuple[str, str, list[str], int, float, float, float | None]:
     """Apply the risk-manager rule set.
 
@@ -522,39 +523,110 @@ def _score_confidence(
     signal: str,
     reports: dict[str, Any],
     decision: Any,
-) -> int:
-    """Initial confidence (0–100) before risk-gate penalties.
+    *,
+    structured_price: bool,
+    structured_rr: bool,
+    agreement: str,
+    freshness_status: str,
+    catalyst_uncertainty: bool,
+) -> tuple[int, list[str]]:
+    """Build confidence (0–100) from STRUCTURED components only.
 
-    The score is a sum of small, deterministic boosts. We keep it
-    intentionally legible so a curious user can read this function and
-    tell exactly why their plan got 67 instead of 72.
+    Phase-0 hardening: we no longer reward verbose agent prose. A
+    long ``market_report`` field tells us nothing about the quality of
+    the signal — the LLM just kept talking. Confidence is now a sum of
+    deterministic, structured signals plus a per-component reason
+    string so a reader can see exactly why a plan got 67 instead of 72.
+
+    Components contributing to confidence:
+      * Final signal strength (base score per canonical label).
+      * Structured decision payload (`decision.signal` is a real field).
+      * Structured price availability (we have a real reference price,
+        not a regex-extracted one).
+      * Structured R:R (entry / stop / target are real, not the
+        defaulted bracket around current price).
+      * Agent agreement (bull/bear, risk team).
+      * Data freshness.
+      * Catalyst uncertainty (open earnings / regulatory event).
     """
+    notes: list[str] = []
     if signal == SIGNAL_AVOID:
-        return 30  # we still report a number; the AVOID label is the signal
+        notes.append("Signal=Avoid → confidence pinned at 30 (the label is the signal).")
+        return 30, notes
     if signal in (SIGNAL_HOLD, SIGNAL_TRIM):
-        return 40
+        notes.append("Signal=Hold/Trim → confidence pinned at 40 (advisory only).")
+        return 40, notes
+
     base = {
         SIGNAL_STRONG_BUY: cfg.confidence_strong_buy + 5,
         SIGNAL_BUY: cfg.confidence_buy + 5,
         SIGNAL_WATCHLIST: cfg.confidence_watchlist,
     }.get(signal, 50)
+    notes.append(f"Base confidence for signal={signal}: {base}.")
 
-    # Small boost for each rich agent section we have. More signal =
-    # more confidence — but capped so it can't swamp the base.
-    boost = 0
-    for k in (
-        "market_report", "sentiment_report", "news_report",
-        "fundamentals_report", "investment_plan", "trader_investment_plan",
-        "final_trade_decision",
-    ):
-        v = reports.get(k)
-        if isinstance(v, str) and len(v.strip()) > 200:
-            boost += 2
+    score = int(base)
 
-    # Boost when we got a structured pydantic decision (vs. a free text blob).
+    # Structured decision payload (vs. free text blob).
     if isinstance(decision, dict) and decision.get("signal"):
-        boost += 5
-    return max(0, min(100, base + min(boost, 15)))
+        score += 5
+        notes.append("+5: structured decision payload present (decision.signal).")
+    else:
+        score -= 3
+        notes.append("-3: no structured decision payload — signal extracted from text.")
+
+    # Structured price.
+    if structured_price:
+        score += 5
+        notes.append("+5: structured reference price available.")
+    else:
+        score -= 8
+        notes.append(
+            "-8: no structured reference price — sizing cannot be trusted."
+        )
+
+    # Structured R:R.
+    if structured_rr:
+        score += 5
+        notes.append("+5: entry/stop/target are structured (not heuristic bracket).")
+    else:
+        score -= 5
+        notes.append(
+            "-5: entry/stop/target are heuristic — derived from a default bracket."
+        )
+
+    # Agent agreement signal — this is structural, not text length.
+    if agreement == "agree":
+        score += 5
+        notes.append("+5: bull/bear and risk debates agree.")
+    elif agreement == "disagree":
+        notes.append("0 here (penalty applied later in risk gates).")
+    elif agreement == "mixed":
+        notes.append("0 here (small mixed-debate penalty applied later).")
+    else:
+        score -= 2
+        notes.append("-2: no debate states present to corroborate the call.")
+
+    # Data freshness.
+    if freshness_status == "fresh":
+        score += 3
+        notes.append("+3: data is fresh (≤2 days).")
+    elif freshness_status == "stale":
+        notes.append("0 here (stale-data penalty applied later in risk gates).")
+    elif freshness_status == "unknown":
+        score -= 3
+        notes.append("-3: trade_date could not be parsed → freshness unknown.")
+
+    # Catalyst uncertainty.
+    if catalyst_uncertainty:
+        score -= 5
+        notes.append(
+            "-5: open catalyst window (earnings/regulatory) — outcome uncertain."
+        )
+
+    final = max(0, min(100, score))
+    if final != score:
+        notes.append(f"Clamped to [0, 100]: {final}.")
+    return final, notes
 
 
 # ---------------------------------------------------------------------------
@@ -619,8 +691,16 @@ def build_trade_plan(
     reports = reports or {}
     text_blob = _aggregate_text(reports)
 
-    # --- Resolve current/reference price from caller, alpaca snapshot, or text ---
+    # --- Resolve current/reference price from STRUCTURED sources only ---
+    #
+    # Phase-0 hardening: regex free-text price extraction is gone. The
+    # planner refuses to size a trade off "the first $123.45 in agent
+    # prose". Acceptable structured sources, in order of preference:
+    #   1. caller-supplied current_price (from run_one_go / web UI).
+    #   2. alpaca quote snapshot (live broker feed).
+    #   3. simulation inputs.last_price (yfinance close).
     cur = _coerce_price(current_price)
+    price_source = "caller" if cur is not None else "none"
     if cur is None and alpaca:
         # Be tolerant of multiple shapes for the alpaca payload.
         for k in ("last_price", "current_price", "price"):
@@ -628,10 +708,13 @@ def build_trade_plan(
         snap = alpaca.get("account_snapshot") if isinstance(alpaca, dict) else None
         if cur is None and isinstance(snap, dict):
             cur = _coerce_price(snap.get("last_price"))
+        if cur is not None:
+            price_source = "alpaca"
     if cur is None and simulation:
-        cur = _coerce_price((simulation.get("inputs") or {}).get("last_price"))
-    if cur is None:
-        cur = _first_price_in_text(text_blob)
+        sim_price = _coerce_price((simulation.get("inputs") or {}).get("last_price"))
+        if sim_price is not None:
+            cur = sim_price
+            price_source = "simulation"
 
     # --- Resolve a signal ---
     sig = _extract_decision_signal(decision)
@@ -664,11 +747,18 @@ def build_trade_plan(
     freshness = _data_freshness(trade_date, run_date=run_date)
 
     # --- Entry / stop / target zones ---
+    #
+    # We track whether stop/target came from a STRUCTURED source (e.g.
+    # the simulation percentile bands or a caller-supplied dict) vs. a
+    # default heuristic bracket. Heuristic R:R is later marked
+    # ``risk_reward_status="heuristic"`` and demoted to Watchlist
+    # unless the config explicitly opts in.
     entry_zone: tuple[float, float] | None = None
     stop: float | None = None
     target: tuple[float, float] | None = None
+    rr_components_structured = False
     if cur is not None:
-        # Default entry around current price ± 1%.
+        # Default entry around current price ± 1% — heuristic bracket.
         entry_zone = _bracket_around(cur, low_pct=0.01, high_pct=0.01)
         # Stop = current * (1 - default_stop_pct).
         stop = round(cur * (1 - cfg.default_stop_pct), 2)
@@ -677,10 +767,11 @@ def build_trade_plan(
         target_low = round(cur + risk_dist * cfg.default_target_multiple * 0.9, 2)
         target_high = round(cur + risk_dist * cfg.default_target_multiple * 1.1, 2)
         target = (target_low, target_high)
-        # Prefer simulation percentiles if we have a 30-day horizon.
+        # Prefer simulation percentiles if we have a 30-day horizon —
+        # those ARE structured data (Monte Carlo terminal percentiles).
         if simulation:
             horizons = (simulation.get("horizons") or {})
-            for hkey in ("1m", "30d", "1mo", "21d"):
+            for hkey in ("1m", "30d", "1mo", "21d", "1_month"):
                 hb = horizons.get(hkey)
                 if isinstance(hb, dict) and hb.get("data_available"):
                     pct = hb.get("percentiles") or {}
@@ -690,10 +781,23 @@ def build_trade_plan(
                         target = (p25 if p25 > cur else target[0], max(p75, target[1]))
                         if p25 < cur:
                             stop = min(stop, round(p25, 2))
+                        rr_components_structured = True
                     break
 
-    # --- Confidence + risk gates ---
-    initial_conf = _score_confidence(cfg, sig, reports, decision)
+    # --- Confidence built from STRUCTURED components only ---
+    # Catalyst uncertainty: we treat any catalyst flag (earnings, FDA,
+    # FOMC, etc.) plus any explicit risk flag as introducing material
+    # outcome uncertainty.
+    catalyst_uncertain = bool(catalysts) or bool(risk_flags)
+    initial_conf, conf_notes = _score_confidence(
+        cfg, sig, reports, decision,
+        structured_price=(cur is not None and price_source != "none"),
+        structured_rr=rr_components_structured,
+        agreement=agreement,
+        freshness_status=str(freshness.get("status", "unknown")),
+        catalyst_uncertainty=catalyst_uncertain,
+    )
+
     inp = _RiskInputs(
         signal=sig,
         confidence=initial_conf,
@@ -706,7 +810,28 @@ def build_trade_plan(
         catalysts=catalysts,
         risk_flags=risk_flags,
     )
-    sig, status, gate_notes, conf, pos_pct, risk_pct, rr = _apply_risk_gates(cfg, inp)
+    sig, status, gate_notes, conf, pos_pct, risk_pct, rr = _apply_risk_gates(
+        cfg, inp, rr_structured=rr_components_structured,
+    )
+
+    # If R:R came from the heuristic bracket, mark accordingly and (by
+    # default) demote any would-be Trade candidate to Watchlist.
+    risk_reward_status = (
+        "structured" if rr_components_structured else
+        ("heuristic" if cur is not None else "unavailable")
+    )
+    if (
+        risk_reward_status == "heuristic"
+        and not cfg.allow_heuristic_rr_for_trade
+        and status == STATUS_TRADE
+    ):
+        gate_notes.append(
+            "Reward/risk uses default heuristic bracket "
+            f"(±1% entry, -{int(cfg.default_stop_pct * 100)}% stop, "
+            f"{cfg.default_target_multiple}× risk target). Demoting to "
+            "Watchlist; set `allow_heuristic_rr_for_trade=True` to opt in."
+        )
+        status = STATUS_WATCHLIST
 
     # --- Follow-up date ---
     try:
@@ -720,15 +845,10 @@ def build_trade_plan(
         "trade_date": trade_date,
         "as_of": (run_date or date.today()).isoformat(),
         "current_price": cur,
-        "reference_price_source": (
-            "caller" if current_price else
-            "alpaca" if alpaca and cur is not None else
-            "simulation" if simulation and cur is not None else
-            "report_text" if cur is not None else
-            "none"
-        ),
+        "reference_price_source": price_source,
         "signal": sig,
         "confidence": conf,
+        "confidence_components": conf_notes,
         "rationale": rationale,
         "catalyst_summary": catalysts,
         "risk_flags": risk_flags,
@@ -746,6 +866,7 @@ def build_trade_plan(
         "stop_level": stop,
         "target_zone": list(target) if target else None,
         "reward_risk_ratio": rr,
+        "risk_reward_status": risk_reward_status,
         "max_position_pct": pos_pct,
         "max_risk_per_trade_pct": risk_pct,
         "follow_up_date": follow_up,
@@ -832,7 +953,11 @@ def render_markdown_card(plan: dict[str, Any]) -> str:
         lines.append(f"| Target zone | `{tz[0]} – {tz[1]}` |")
     else:
         lines.append("| Target zone | _n/a_ |")
-    lines.append(f"| Reward / risk | `{rr if rr is not None else 'n/a'}` |")
+    rr_status = plan.get("risk_reward_status", "unknown")
+    lines.append(
+        f"| Reward / risk | `{rr if rr is not None else 'n/a'}` "
+        f"(source: `{rr_status}`) |"
+    )
     lines.append(f"| Max position size | `{pos}%` |")
     lines.append(f"| Max risk per trade | `{risk_pct}%` |")
     lines.append(f"| Data freshness | "

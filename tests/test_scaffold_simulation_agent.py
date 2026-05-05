@@ -112,7 +112,10 @@ def test_simulation_defaults_cover_required_horizons() -> None:
     assert set(SIMULATION_DEFAULTS["horizons"]) == {"1_week", "1_month", "3_months"}
     assert SIMULATION_DEFAULTS["monte_carlo_paths"] >= 100
     assert SIMULATION_DEFAULTS["volatility_source"] in ("yfinance", "heuristic")
-    assert isinstance(SIMULATION_DEFAULTS["random_seed"], int)
+    # Phase-0 hardening: default seed is None ("draw fresh entropy") so
+    # consecutive runs do not produce identical bands. Tests / configs
+    # that need reproducibility must set an explicit seed.
+    assert SIMULATION_DEFAULTS["random_seed"] is None
 
 
 # --- Numerical helpers ------------------------------------------------------
@@ -210,6 +213,59 @@ def test_run_simulation_unavailable_when_no_price() -> None:
     assert structured["method"] == "unavailable"
     for block in structured["horizons"].values():
         assert block["data_available"] is False
+
+
+def test_phase0_default_seed_is_random_and_disclosed() -> None:
+    """Phase-0 hardening: default seed handling MUST be 'random',
+    disclosed in caveats, and surfaced in the config block. No more
+    hard-coded 1729 illusion of stability."""
+    structured, _ = run_simulation(
+        ticker="NVDA",
+        trade_date="2026-05-01",
+        base_reports={},
+        config={"monte_carlo_paths": 100},  # no seed → default
+        gather_override=_ok_gather,
+    )
+    assert structured["config"]["random_seed_source"] == "random"
+    assert any(
+        "seed source" in c.lower() or "seed_source" in c.lower()
+        for c in structured["caveats"]
+    )
+
+
+def test_phase0_ticker_date_seed_is_deterministic() -> None:
+    """When seed='ticker_date', two runs with the same (ticker, date)
+    must produce identical bands, but a different ticker must NOT."""
+    a, _ = run_simulation(
+        ticker="NVDA",
+        trade_date="2026-05-01",
+        base_reports={},
+        config={"monte_carlo_paths": 200, "random_seed": "ticker_date"},
+        gather_override=_ok_gather,
+    )
+    b, _ = run_simulation(
+        ticker="NVDA",
+        trade_date="2026-05-01",
+        base_reports={},
+        config={"monte_carlo_paths": 200, "random_seed": "ticker_date"},
+        gather_override=_ok_gather,
+    )
+    c, _ = run_simulation(
+        ticker="AMD",
+        trade_date="2026-05-01",
+        base_reports={},
+        config={"monte_carlo_paths": 200, "random_seed": "ticker_date"},
+        gather_override=_ok_gather,
+    )
+    assert a["config"]["random_seed_source"] == "ticker_date"
+    assert (
+        a["horizons"]["1_month"]["percentiles"]
+        == b["horizons"]["1_month"]["percentiles"]
+    )
+    assert (
+        a["horizons"]["1_month"]["percentiles"]
+        != c["horizons"]["1_month"]["percentiles"]
+    )
 
 
 def test_run_simulation_respects_seed_for_reproducibility() -> None:
