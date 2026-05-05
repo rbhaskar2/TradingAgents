@@ -172,19 +172,49 @@ class TestPickExpiration:
 
 @pytest.mark.unit
 class TestExpectedMove:
-    def test_straddle_formula(self):
+    def test_default_method_is_mean_abs_normal(self):
+        """Phase-0 hardening: default coefficient is sqrt(2/pi), the
+        mean-absolute-move scale under a normal-returns model. The
+        legacy hard-coded 0.85 chat-room number is no longer the
+        default."""
+        import math
+
         atm_call = _quote(500, 10.0)
         atm_put = _quote(500, 10.0)
         em = oa.expected_move_from_straddle(500.0, atm_call, atm_put, 30)
         assert em is not None
-        # 0.85 * (10 + 10) = 17
+        expected = math.sqrt(2.0 / math.pi) * 20.0
+        assert abs(em["expected_move_abs"] - round(expected, 4)) < 1e-3
+        assert abs(em["coefficient"] - math.sqrt(2.0 / math.pi)) < 1e-6
+        assert em["method"] == "mean_abs_normal"
+        # Formula must be in the result for traceability in JSON / MD.
+        assert "sqrt(2" in em["formula"]
+        assert em["is_heuristic"] is True
+        assert em["days_to_expiration"] == 30
+
+    def test_rule_of_thumb_85_method_still_available(self):
+        atm_call = _quote(500, 10.0)
+        atm_put = _quote(500, 10.0)
+        em = oa.expected_move_from_straddle(
+            500.0, atm_call, atm_put, 30, method="rule_of_thumb_85",
+        )
+        assert em is not None
         assert abs(em["expected_move_abs"] - 17.0) < 1e-9
-        # range = 500 ± 17
+        assert em["coefficient"] == 0.85
+        assert em["method"] == "rule_of_thumb_85"
+        # Range = 500 ± 17 under the legacy method.
         assert abs(em["lower"] - 483.0) < 1e-9
         assert abs(em["upper"] - 517.0) < 1e-9
-        assert em["days_to_expiration"] == 30
-        # Method string is human-readable, not fabricated.
-        assert "0.85" in em["method"] and "ATM" in em["method"]
+
+    def test_unknown_method_falls_back_to_default(self):
+        em = oa.expected_move_from_straddle(
+            500.0, _quote(500, 10), _quote(500, 10), 30,
+            method="not_a_method",
+        )
+        assert em is not None
+        assert em["method"] == "not_a_method"  # we record what was asked
+        # Coefficient came from the default, so the magnitude matches.
+        assert abs(em["coefficient"] - oa.EXPECTED_MOVE_COEFF_NORMAL) < 1e-6
 
     def test_returns_none_when_inputs_missing(self):
         assert oa.expected_move_from_straddle(None, _quote(500, 10), _quote(500, 10), 30) is None
@@ -271,6 +301,74 @@ class TestCoveredCall:
                                 calls=[_quote(550, 5)], puts=[])
         assert oa.covered_call_candidates(chain, underlying=None,
                                           days_to_expiration=10) == []
+
+
+@pytest.mark.unit
+class TestCandidateRankingPhase0:
+    """Phase-0 hardening: annualized yield must NOT be the primary sort
+    key. Two candidates where one has a high annualized yield but
+    illiquid / wide spreads / very short DTE should NOT outrank a
+    well-liquid, sane-DTE candidate just because its annualized yield is
+    larger."""
+
+    def test_short_dated_high_yield_does_not_outrank_quality(self):
+        # 3-DTE 'lottery' call: tasty premium for the term but illiquid
+        # and a wide quoted spread → annualised yield is huge but the
+        # contract is junk. Premium 4.0 / 3 DTE / underlying 500 →
+        # premium_yield 0.8% → annualised 0.8 * 365/3 ≈ 97%.
+        bad = oa.OptionQuote(
+            strike=510, last_price=4.0, bid=3.5, ask=4.5, mid=4.0,
+            implied_vol=2.5, volume=2, open_interest=5, in_the_money=False,
+        )
+        # 30-DTE solid covered-call candidate: lower annualised yield
+        # (~30%) but excellent liquidity and tight spread.
+        good = oa.OptionQuote(
+            strike=515, last_price=2.5, bid=2.45, ask=2.55, mid=2.50,
+            implied_vol=0.32, volume=900, open_interest=2500,
+            in_the_money=False,
+        )
+        chain_bad = oa.OptionsChain(ticker="X", expiration="X",
+                                    calls=[bad], puts=[])
+        [bad_cand] = oa.covered_call_candidates(
+            chain_bad, underlying=500.0, days_to_expiration=3, top_n=5,
+        )
+        chain_good = oa.OptionsChain(ticker="X", expiration="X",
+                                     calls=[good], puts=[])
+        [good_cand] = oa.covered_call_candidates(
+            chain_good, underlying=500.0, days_to_expiration=30, top_n=5,
+        )
+        # The short-dated junk has a higher annualised yield...
+        assert bad_cand.annualized_yield_pct > good_cand.annualized_yield_pct
+        # ...but the quality candidate must score higher overall.
+        assert good_cand.composite_score > bad_cand.composite_score
+
+    def test_short_dated_yield_warning_is_emitted(self):
+        # 5-DTE call with very high implied annualized yield → expect
+        # the explicit "annualized yield is misleading" warning.
+        chain = oa.OptionsChain(
+            ticker="X", expiration="X",
+            calls=[_quote(550, 10.0, vol=200, oi=500)], puts=[],
+        )
+        [c] = oa.covered_call_candidates(
+            chain, underlying=500.0, days_to_expiration=5, top_n=5,
+        )
+        assert c.annualized_yield_pct >= 50.0
+        assert any("misleading" in w for w in c.warnings)
+
+    def test_score_components_are_recorded(self):
+        chain = oa.OptionsChain(
+            ticker="X", expiration="X",
+            calls=[_quote(515, 2.5, vol=900, oi=2500, iv=0.32)], puts=[],
+        )
+        [c] = oa.covered_call_candidates(
+            chain, underlying=500.0, days_to_expiration=30, top_n=5,
+        )
+        for k in ("liquidity", "premium_yield", "moneyness",
+                  "spread_tightness", "dte_preference",
+                  "iv_context", "annualized_tiebreak", "total"):
+            assert k in c.score_components, f"missing component: {k}"
+        # Composite score is bounded.
+        assert 0.0 <= c.composite_score <= 100.0
 
 
 @pytest.mark.unit

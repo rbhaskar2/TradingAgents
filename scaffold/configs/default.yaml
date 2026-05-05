@@ -127,5 +127,11 @@ custom_agents:
     # Emit the per-factor availability/source breakdown. Disable to
     # save a bit of LLM context; the structured JSON is unaffected.
     include_factor_impacts: true
-    # Fixed seed → reproducible bands across runs. Change to taste.
-    random_seed: 1729
+    # Phase-0 hardening: seed handling.
+    #   ~ (null)        → draw fresh entropy each run; bands will vary
+    #                     across consecutive runs (expected variability).
+    #   "ticker_date"   → derive a stable seed from (ticker, trade_date)
+    #                     for reproducibility tied to inputs only.
+    #   <integer>       → fixed seed; reproducible but masks Monte Carlo
+    #                     variance — use sparingly.
+    random_seed: ticker_date

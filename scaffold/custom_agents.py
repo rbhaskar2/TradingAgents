@@ -91,6 +91,15 @@ PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
 
 # Default simulation knobs. Overridable per-run via
 # `custom_agents.simulation.*` in YAML.
+#
+# Phase-0 hardening: ``random_seed`` defaults to ``None`` (meaning "draw
+# fresh entropy on each run") so two consecutive simulations of the
+# same ticker are NOT identical — that previously created a false
+# illusion of stability across reports. For deterministic reproducibility
+# you can either:
+#   * set ``random_seed`` to an explicit integer in YAML, OR
+#   * set ``random_seed: "ticker_date"`` to derive one deterministically
+#     from (ticker, trade_date) without picking a magic number.
 SIMULATION_DEFAULTS: dict[str, Any] = {
     "horizons": ["1_week", "1_month", "3_months"],
     "monte_carlo_paths": 2000,
@@ -98,8 +107,32 @@ SIMULATION_DEFAULTS: dict[str, Any] = {
     # "heuristic" → fixed sector-agnostic 30% annualized vol with a caveat.
     "volatility_source": "yfinance",
     "include_factor_impacts": True,
-    "random_seed": 1729,
+    # None ⇒ random per-run; "ticker_date" ⇒ derived from inputs;
+    # int ⇒ fixed (use sparingly — masks Monte Carlo variability).
+    "random_seed": None,
 }
+
+
+def _resolve_simulation_seed(raw: Any, *, ticker: str, trade_date: str) -> tuple[int, str]:
+    """Normalize the ``random_seed`` knob to (seed_int, source_label).
+
+    * ``None`` / missing → fresh entropy. Source = ``"random"``.
+    * ``"ticker_date"`` (case-insensitive) → deterministic hash of the
+      (ticker, trade_date) tuple. Source = ``"ticker_date"``.
+    * ``int`` → that integer. Source = ``"explicit"``.
+    """
+    if raw is None:
+        return random.SystemRandom().randint(0, 2**31 - 1), "random"
+    if isinstance(raw, str) and raw.strip().lower() in ("ticker_date", "ticker-date"):
+        # Stable hash across processes — sha256 of the canonical tuple.
+        import hashlib
+
+        h = hashlib.sha256(f"{ticker.upper()}|{trade_date}".encode("utf-8")).digest()
+        return int.from_bytes(h[:4], "big"), "ticker_date"
+    try:
+        return int(raw), "explicit"
+    except (TypeError, ValueError):
+        return random.SystemRandom().randint(0, 2**31 - 1), "random"
 
 
 # Trading-day counts per supported horizon (US equities, ~252/year).
@@ -580,7 +613,11 @@ def run_simulation(
     cfg = {**SIMULATION_DEFAULTS, **(config or {})}
     horizons = list(cfg.get("horizons") or SIMULATION_DEFAULTS["horizons"])
     paths = int(cfg.get("monte_carlo_paths") or SIMULATION_DEFAULTS["monte_carlo_paths"])
-    seed = int(cfg.get("random_seed") or SIMULATION_DEFAULTS["random_seed"])
+    seed, seed_source = _resolve_simulation_seed(
+        cfg.get("random_seed", SIMULATION_DEFAULTS["random_seed"]),
+        ticker=ticker,
+        trade_date=trade_date,
+    )
     include_factors = bool(cfg.get("include_factor_impacts", True))
     vol_pref = str(cfg.get("volatility_source") or "yfinance").lower()
 
@@ -591,8 +628,12 @@ def run_simulation(
 
     caveats: list[str] = [
         "This simulation is illustrative research output, not a forecast or trade signal.",
-        "Geometric-Brownian-motion paths assume log-normal returns and constant volatility — real markets violate both.",
+        "Geometric-Brownian-motion paths assume log-normal returns and constant volatility — real markets violate both. Annual drift is fixed at 0.0 (no risk-premium assumed); annual vol is taken from yfinance history when available, else a heuristic 30%.",
         "No options-implied vol, no live macro feed, no event-driven jumps.",
+        f"Random seed source: {seed_source} (seed={seed}). With "
+        "seed_source='random', running again will produce different "
+        "percentile bands — that variability is the point. Heuristic "
+        "bands MUST NOT be fed into stop/target as if calibrated.",
     ]
     method = "monte_carlo_gbm"
     use_heuristic = (vol_pref == "heuristic") or (not ctx_ok) or (ctx.get("annual_vol") is None)
@@ -619,6 +660,7 @@ def run_simulation(
                     "volatility_source": vol_pref,
                     "include_factor_impacts": include_factors,
                     "random_seed": seed,
+                    "random_seed_source": seed_source,
                 },
             },
             False,
@@ -691,6 +733,7 @@ def run_simulation(
             "volatility_source": vol_pref,
             "include_factor_impacts": include_factors,
             "random_seed": seed,
+            "random_seed_source": seed_source,
         },
     }
     return structured, (method == "monte_carlo_gbm")

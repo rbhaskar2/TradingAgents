@@ -139,11 +139,30 @@ class CleanResult:
         summary: the structured decision summary the cleaner generated
             (also embedded as Markdown in ``markdown``). May be empty if
             we couldn't extract anything meaningful.
+        provenance: metadata documenting that the cleaner is a
+            *presentation* layer only — the canonical structured payload
+            (run.py JSON, trading_decision JSON, options-analyzer JSON)
+            remains the source of truth. The cleaned Markdown is for
+            human consumption and MUST NOT be parsed by downstream
+            tooling as if it were structured data.
     """
 
     markdown: str
     diagnostics: list[str] = field(default_factory=list)
     summary: dict[str, Any] = field(default_factory=dict)
+    provenance: dict[str, Any] = field(default_factory=dict)
+
+
+# Provenance banner injected into the cleaned Markdown (immediately
+# below the title) so a human reader can see at a glance that the
+# cleaner ran and that the JSON sidecars remain the authoritative
+# source of truth.
+PROVENANCE_BANNER = (
+    "<!-- report_cleaner: presentation layer only. Canonical truth lives "
+    "in the JSON sidecars (run.py final_state, trading_decision plan, "
+    "options_analyzer payload). Do not parse this Markdown as structured "
+    "data. -->"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -684,7 +703,17 @@ def clean_report(
         decision summary, and a list of human-readable diagnostics.
     """
     if not isinstance(markdown, str) or not markdown:
-        return CleanResult(markdown=markdown or "", diagnostics=[], summary={})
+        return CleanResult(
+            markdown=markdown or "",
+            diagnostics=[],
+            summary={},
+            provenance={
+                "source_of_truth": "json_sidecars",
+                "cleaner_ran": False,
+                "ticker": ticker,
+                "trade_date": trade_date,
+            },
+        )
 
     diagnostics: list[str] = []
     cleaned = markdown
@@ -735,10 +764,31 @@ def clean_report(
                 f"Flagged {len(summary['conflicts'])} conflicting section(s)"
             )
 
-    # 5. Final whitespace tidy.
+    # 5. Provenance banner — explicit declaration that the cleaned
+    # Markdown is presentation-only and JSON sidecars are authoritative.
+    cleaned = _inject_after_title(cleaned, PROVENANCE_BANNER)
+
+    # 6. Final whitespace tidy.
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).rstrip() + "\n"
 
-    return CleanResult(markdown=cleaned, diagnostics=diagnostics, summary=summary)
+    provenance = {
+        "source_of_truth": "json_sidecars",
+        "cleaner_ran": True,
+        "ticker": ticker,
+        "trade_date": trade_date,
+        "diagnostics": list(diagnostics),
+        "note": (
+            "This Markdown is a presentation layer over the canonical "
+            "JSON payloads (run.py final_state, trading_decision plan, "
+            "options_analyzer result). Do not parse it as structured data."
+        ),
+    }
+    return CleanResult(
+        markdown=cleaned,
+        diagnostics=diagnostics,
+        summary=summary,
+        provenance=provenance,
+    )
 
 
 def _parse_sections(markdown: str) -> dict[str, str]:

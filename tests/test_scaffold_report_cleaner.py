@@ -386,3 +386,28 @@ def test_clean_report_chinese_passthrough_left_to_language_guard():
     # Surrounding content (including the CJK passage) is preserved
     # for the language guard to handle.
     assert "买入信号" in result.markdown
+
+
+def test_phase0_provenance_metadata_present():
+    """Phase-0 hardening: the cleaner must declare itself as a
+    presentation layer and point at the JSON sidecars as canonical."""
+    md = "# T\n\n## Market analyst report\n\nBuy.\n"
+    result = report_cleaner.clean_report(
+        md, ticker="UNH", trade_date="2026-05-01",
+        decision="BUY",
+    )
+    assert result.provenance["source_of_truth"] == "json_sidecars"
+    assert result.provenance["cleaner_ran"] is True
+    assert result.provenance["ticker"] == "UNH"
+    # Inline Markdown banner is also present so a human reader is
+    # aware the markdown is presentation-only.
+    assert "report_cleaner" in result.markdown
+    assert "presentation" in result.markdown.lower()
+
+
+def test_phase0_provenance_when_input_empty():
+    result = report_cleaner.clean_report(
+        "", ticker="X", trade_date="2026-05-01",
+    )
+    assert result.provenance["source_of_truth"] == "json_sidecars"
+    assert result.provenance["cleaner_ran"] is False

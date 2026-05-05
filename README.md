@@ -27,6 +27,84 @@
 
 # TradingAgents: Multi-Agents LLM Financial Trading Framework
 
+## Phase 0 model-risk notes (read this first)
+
+This project is **research / educational software** that orchestrates LLM
+agents and a few deterministic numeric helpers. It is **not** a calibrated
+quant model. Phase-0 hardening (branch `phase0-quant-hardening`) tightens
+several places where the previous code implied more rigor than it
+actually had:
+
+- **Options expected-move heuristic.** The expected-move calculation in
+  `scaffold/options_analyzer.py` is straddle-implied, not a true
+  one-sigma bound. The default coefficient is now `sqrt(2/π) ≈ 0.79788`
+  (the mean absolute move under a normal-returns model). The legacy
+  `0.85` chat-room rule-of-thumb is selectable as
+  `method="rule_of_thumb_85"`. The chosen `method`, `coefficient`, and
+  `formula` are emitted in both the JSON sidecar and the Markdown
+  report, and the row is explicitly labelled a heuristic. **No IV
+  surface, no Greeks, no calibrated model is used.**
+- **Options candidate ranking.** Covered-call and cash-secured-put
+  candidates are no longer ranked primarily by annualized yield. They
+  are ranked by a transparent composite score that weighs liquidity
+  (40%), raw premium yield (15%, capped), moneyness (15%), spread
+  tightness (10%), DTE preference (10%), and IV context (10%).
+  Annualized yield contributes only a small tie-break inside the score
+  (max 0.5 points) so it cannot dominate ordering. Short-DTE
+  candidates with extreme annualized yield receive an explicit warning
+  that the number is misleading. Components are surfaced in
+  `score_components` for auditability.
+- **Trading-decision confidence is structural.** Confidence in
+  `scaffold/trading_decision.py` is now built from structured signals
+  only — final-signal strength, structured decision payload,
+  structured price availability, structured R:R, agent agreement, data
+  freshness, and catalyst uncertainty — and never from the verbosity
+  of agent prose. Each contribution is recorded in
+  `confidence_components` so a reader can see exactly why a plan
+  scored 67 instead of 72.
+- **No regex price extraction for sizing.** The trading-decision layer
+  no longer mines a "current price" out of free text. Acceptable
+  structured sources are caller-supplied price, Alpaca quote, or
+  simulation `inputs.last_price`. With no structured price the plan
+  is gated to `Needs data` and recommends 0% size.
+- **Reward/risk gate actually gates.** When stop/target are derived
+  from the default heuristic bracket (no simulation percentile bands,
+  no structured zones), the plan gets `risk_reward_status="heuristic"`
+  and is demoted to Watchlist by default. Set
+  `allow_heuristic_rr_for_trade=true` in YAML to opt in.
+- **Simulation seed.** `SIMULATION_DEFAULTS["random_seed"]` defaults to
+  `None` (fresh entropy) so consecutive runs produce different bands —
+  that variability is the point of a Monte Carlo. For reproducibility
+  you can set an explicit integer or `"ticker_date"` (a stable hash of
+  the (ticker, trade_date) tuple). `random_seed_source` is recorded in
+  the structured output and a caveat is appended to every run. **Do
+  not feed simulation heuristic bands into stop/target as if
+  calibrated.**
+- **Report cleaner is presentation only.** The cleaned Markdown is for
+  human consumption; the JSON sidecars (`run.py final_state`,
+  `trading_decision` plan, `options_analyzer` payload) remain the
+  canonical source of truth. The cleaner now records this in a
+  `provenance` block and injects an HTML comment in the cleaned
+  Markdown so downstream tooling does not parse the prose as
+  structured data.
+
+These changes do **not** add execution / order placement; the codebase
+remains read-only research. Limitations that are still in force:
+
+- No options Greeks, no IV surface, no calibrated factor model.
+- Monte Carlo paths assume log-normal returns and constant volatility.
+- "Annual drift" in the simulation is fixed at 0.0 (no risk-premium
+  assumed); annual vol comes from yfinance close-to-close history when
+  available, else a fixed 30% heuristic.
+- Backtest support is a stub — historical performance is never
+  fabricated.
+
+See `tests/test_options_analyzer.py`,
+`tests/test_trading_decision.py`,
+`tests/test_scaffold_simulation_agent.py`, and
+`tests/test_scaffold_report_cleaner.py` for the Phase-0 invariants
+exercised on every commit.
+
 ## News
 - [2026-04] **TradingAgents v0.2.4** released with structured-output agents (Research Manager, Trader, Portfolio Manager), LangGraph checkpoint resume, persistent decision log, DeepSeek/Qwen/GLM/Azure provider support, Docker, and a Windows UTF-8 encoding fix. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 - [2026-03] **TradingAgents v0.2.3** released with multi-language support, GPT-5.4 family models, unified model catalog, backtesting date fidelity, and proxy support.
