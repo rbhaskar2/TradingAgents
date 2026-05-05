@@ -122,6 +122,33 @@ Provider/model overrides (any subcommand): `--provider openai
 loaded from `.env` at the repo root. **No automatic order placement;
 Alpaca is read-only. Educational use only — not financial advice.**
 
+#### Trade-date default
+
+The "as-of" date is now resolved at run time from your machine's local
+date (`YYYY-MM-DD`). You should not need to pass `--trade-date` for a
+normal run — it always defaults to today.
+
+```bash
+# Today (no flag needed)
+python scaffold/run_one_go.py single NVDA
+
+# Explicit override (back-dated analysis):
+python scaffold/run_one_go.py single NVDA --trade-date 2026-04-15
+
+# Same in the web UI: the date field is pre-filled with today's date,
+# and you can edit it before submitting. To pre-fill a different
+# default for the whole UI session:
+python scaffold/run_one_go.py ui --default-trade-date 2026-04-15
+
+# Make targets honour the same convention:
+make single TICKER=NVDA                       # today
+make single TICKER=NVDA TRADE_DATE=2026-04-15 # override
+```
+
+The legacy `2026-05-01` placeholder no longer appears anywhere in the
+form, CLI help, or Make defaults. If you see it again, it's stale —
+file an issue.
+
 Every `single` / `multi` / `portfolio` / `retirement` run also emits a
 **Trading Decision Layer** plan (signal, confidence, entry/stop/target,
 reward/risk, position cap, follow-up date) as a JSON sidecar plus an

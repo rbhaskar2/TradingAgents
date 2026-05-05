@@ -32,9 +32,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import date
 from pathlib import Path
 
 import yaml
+
+
+def today_iso() -> str:
+    """Today's local date as YYYY-MM-DD.
+
+    Wrapped in a function so callers (and tests) can monkey-patch it
+    and so the default is resolved at *call* time, not at module-load
+    time.
+    """
+    return date.today().isoformat()
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCAFFOLD = Path(__file__).resolve().parent
@@ -152,8 +163,8 @@ def _trading_decision_block_from_args(args: argparse.Namespace) -> dict | None:
 
 
 def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--trade-date", default="2026-05-01",
-                   help="As-of date (YYYY-MM-DD). Default: 2026-05-01.")
+    p.add_argument("--trade-date", default=None,
+                   help="As-of date (YYYY-MM-DD). Default: today's local date.")
     p.add_argument("--provider", default="ollama",
                    help="LLM provider (ollama / openai / anthropic / ...). Default: ollama.")
     p.add_argument("--deep-model", default="qwen2.5:14b",
@@ -497,8 +508,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Host to bind. Must be a loopback address.")
     p_ui.add_argument("--port", type=int, default=8765,
                       help="Port to bind. Default: 8765.")
-    p_ui.add_argument("--default-trade-date", default="2026-05-01",
-                      help="Pre-fill the trade-date field.")
+    p_ui.add_argument("--default-trade-date", default=None,
+                      help="Pre-fill the trade-date field. "
+                           "Default: today's local date.")
 
     p_pre = sub.add_parser(
         "preflight",
@@ -520,6 +532,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    # Resolve the deferred defaults *now*, after argparse has run, so
+    # ``--trade-date`` / ``--default-trade-date`` track today's local
+    # date when the user did not pass an explicit value.
+    if getattr(args, "trade_date", "OMITTED") is None:
+        args.trade_date = today_iso()
+    if getattr(args, "default_trade_date", "OMITTED") is None:
+        args.default_trade_date = today_iso()
     handlers = {
         "setup": cmd_setup,
         "quote": cmd_quote,

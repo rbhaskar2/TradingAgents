@@ -7,7 +7,7 @@ browser instead of the CLI:
   * Enter one or more tickers, OR upload a positions CSV.
   * Pick a mode (single / multi / portfolio / retirement) + depth
     (lite / deep), provider (default ``ollama``), and trade date
-    (default ``2026-05-01``, configurable via ``--default-trade-date``).
+    (default: today's local date, configurable via ``--default-trade-date``).
   * Submit. The backend runs the existing CLI in a background thread
     via ``subprocess`` (it never duplicates agent code) and streams
     log output to a job record.
@@ -52,7 +52,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from email.parser import BytesParser
 from email.policy import default as email_default
 from http import HTTPStatus
@@ -325,6 +325,16 @@ def validate_trade_date(raw: str) -> str:
     # parse to make sure month/day are real
     datetime.strptime(raw, "%Y-%m-%d")
     return raw
+
+
+def today_iso() -> str:
+    """Today's local date as YYYY-MM-DD.
+
+    Wrapped in a function so tests can monkey-patch it and so callers
+    don't capture the import-time value (which would freeze the default
+    for the lifetime of the process).
+    """
+    return date.today().isoformat()
 
 
 _ALLOWED_PROVIDERS = {
@@ -2197,7 +2207,10 @@ def parse_multipart(content_type: str, body: bytes) -> dict[str, Any]:
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "TradingAgentsLocalUI/0.1"
-    default_trade_date: str = "2026-05-01"
+    # Set per-server in make_server(); falls back to today's local date
+    # if a handler is somehow instantiated without going through the
+    # bound subclass.
+    default_trade_date: str | None = None
 
     # Refuse to serve clients other than loopback. The bind address
     # already prevents this in practice, but we double-check the peer.
@@ -2252,8 +2265,12 @@ class _Handler(BaseHTTPRequestHandler):
         path = url.path
 
         if path == "/" or path == "/index.html":
+            # Re-resolve on every render so the form pre-fill follows
+            # the wall clock — long-running UI sessions still get
+            # today's date the next time the page loads.
+            current = self.default_trade_date or today_iso()
             html_body = INDEX_HTML.replace("__DEFAULT_DATE__",
-                                           html.escape(self.default_trade_date))
+                                           html.escape(current))
             self._send_text(HTTPStatus.OK, html_body, "text/html")
             return
         if path == "/static/style.css":
@@ -2446,7 +2463,7 @@ def build_job_from_form(form: dict) -> Job:
                             _ALLOWED_DEPTHS, "depth")
     provider = validate_choice(_get(form, "provider", default="ollama"),
                                _ALLOWED_PROVIDERS, "provider")
-    trade_date = validate_trade_date(_get(form, "trade_date", default="2026-05-01"))
+    trade_date = validate_trade_date(_get(form, "trade_date", default=today_iso()))
     deep_model = validate_model(_get(form, "deep_model", default="qwen2.5:14b"),
                                 "deep-model")
     quick_model = validate_model(_get(form, "quick_model", default="qwen2.5:14b"),
@@ -2524,7 +2541,8 @@ def _truthy(v: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def make_server(host: str, port: int, default_trade_date: str) -> ThreadingHTTPServer:
+def make_server(host: str, port: int,
+                default_trade_date: str | None) -> ThreadingHTTPServer:
     if host not in LOOPBACK_HOSTS:
         raise ValueError(
             f"refusing to bind {host!r} — web_app is loopback-only by design"
@@ -2533,6 +2551,8 @@ def make_server(host: str, port: int, default_trade_date: str) -> ThreadingHTTPS
     class BoundHandler(_Handler):
         pass
 
+    # ``None`` means "follow the wall clock": each GET / re-resolves
+    # today's local date when it renders the form.
     BoundHandler.default_trade_date = default_trade_date
     return ThreadingHTTPServer((host, port), BoundHandler)
 
@@ -2547,10 +2567,13 @@ def main(argv: list[str] | None = None) -> int:
                    help="Host to bind. Must be a loopback address. Default: 127.0.0.1.")
     p.add_argument("--port", type=int, default=DEFAULT_PORT,
                    help=f"Port to bind. Default: {DEFAULT_PORT}.")
-    p.add_argument("--default-trade-date", default="2026-05-01",
-                   help="Pre-fill the trade-date field. Default: 2026-05-01.")
+    p.add_argument("--default-trade-date", default=None,
+                   help="Pre-fill the trade-date field. "
+                        "Default: today's local date (YYYY-MM-DD).")
     args = p.parse_args(argv)
 
+    if args.default_trade_date is None:
+        args.default_trade_date = today_iso()
     validate_trade_date(args.default_trade_date)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)

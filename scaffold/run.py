@@ -192,9 +192,10 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
     # their YAML or pass ``--raw-report`` on the CLI to disable it.
     report_cleaning_enabled = bool(yaml_cfg.get("report_cleaning", True))
 
+    from datetime import date as _date
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
-        trade_date=str(run.get("trade_date", "2024-05-10")),
+        trade_date=str(run.get("trade_date") or _date.today().isoformat()),
         selected_analysts=list(
             run.get("selected_analysts", ["market", "social", "news", "fundamentals"])
         ),

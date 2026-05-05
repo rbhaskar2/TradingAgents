@@ -390,7 +390,7 @@ next to the would-be `.docx` so you can convert it later.
 python scaffold/portfolio_to_docx.py \
   --csv ~/Downloads/Portfolio_Positions.csv \
   --base-config scaffold/configs/default.yaml \
-  --trade-date 2026-05-01 \
+  --trade-date "$(date +%Y-%m-%d)" \
   --min-value 1000 \
   --top-n 15 \
   --output-dir scaffold/runs \
@@ -466,7 +466,9 @@ No new Python dependencies — it runs on the standard library
 
 - Form for one-shot runs: enter tickers, upload a positions CSV, pick
   mode (single / multi / portfolio / retirement), depth, provider
-  (default `ollama`), trade date (default `2026-05-01`).
+  (default `ollama`), trade date (default: today's local date — pass
+  `--default-trade-date YYYY-MM-DD` to pre-fill a different one, or
+  override the field in the form for a one-off).
 - **Model picker**: deep / quick model fields auto-suggest the models
   installed on your local Ollama daemon (queried via the JSON endpoint
   `GET /api/ollama/models`). If Ollama is unreachable, the fields fall
@@ -515,7 +517,9 @@ No new Python dependencies — it runs on the standard library
 make ui                                  # http://127.0.0.1:8765
 # or:
 python scaffold/run_one_go.py ui         # same thing
-python scaffold/run_one_go.py ui --port 9000 --default-trade-date 2026-05-01
+python scaffold/run_one_go.py ui --port 9000 --default-trade-date 2026-04-15
+# or (lets the UI pick today's local date automatically):
+python scaffold/run_one_go.py ui --port 9000
 python scaffold/web_app.py               # equivalent
 ```
 

@@ -20,7 +20,9 @@ ONEGO := $(PY) scaffold/run_one_go.py
 TICKER     ?= NVDA
 TICKERS    ?= NVDA AAPL
 CSV        ?=
-TRADE_DATE ?= 2026-05-01
+# Default trade date follows the wall clock — override with
+# `make single TRADE_DATE=2026-04-15` for a back-dated run.
+TRADE_DATE ?= $(shell date +%Y-%m-%d)
 DEPTH      ?= lite
 PROVIDER   ?= ollama
 MODEL      ?= qwen2.5:14b

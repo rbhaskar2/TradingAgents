@@ -639,8 +639,10 @@ def main(argv: list[str] | None = None) -> int:
     base_cfg_path = Path(args.base_config).expanduser().resolve()
     base_cfg = _load_base_config(base_cfg_path)
 
+    from datetime import date as _date
     trade_date = args.trade_date or str(
-        (base_cfg.get("run") or {}).get("trade_date", "2024-05-10")
+        (base_cfg.get("run") or {}).get("trade_date")
+        or _date.today().isoformat()
     )
 
     include = _parse_csv_arg(args.include)
