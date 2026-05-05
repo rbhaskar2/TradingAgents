@@ -42,6 +42,7 @@ import yaml
 # Ollama model and retirement preset have one source of truth.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _defaults import default_ollama_model, default_retirement_preset  # noqa: E402
+import settings as user_settings  # noqa: E402
 
 
 def today_iso() -> str:
@@ -173,24 +174,31 @@ def _trading_decision_block_from_args(args: argparse.Namespace) -> dict | None:
 
 
 def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
+    # Resolve user-saved Settings once at parser-build time; CLI flags
+    # the user *explicitly* passes still override these (argparse stores
+    # the user value over the default). When no settings file exists the
+    # fallback Settings carry env-var-resolved model defaults so the
+    # historical $TRADINGAGENTS_DEFAULT_MODEL contract still holds.
+    s = user_settings.load_settings()
     p.add_argument("--trade-date", default=None,
-                   help="As-of date (YYYY-MM-DD). Default: today's local date.")
-    p.add_argument("--provider", default="ollama",
-                   help="LLM provider (ollama / openai / anthropic / ...). Default: ollama.")
-    _default_model = default_ollama_model()
-    p.add_argument("--deep-model", default=_default_model,
-                   help="Deep-think model name. Default: "
-                        f"{_default_model} (override with "
+                   help="As-of date (YYYY-MM-DD). Default: today's local date "
+                        "or the saved Settings explicit date.")
+    p.add_argument("--provider", default=s.default_provider,
+                   help=f"LLM provider. Default: {s.default_provider}.")
+    p.add_argument("--deep-model", default=s.default_deep_model,
+                   help=f"Deep-think model name. Default: {s.default_deep_model} "
+                        "(override with --deep-model, saved Settings, or "
                         "$TRADINGAGENTS_DEFAULT_MODEL).")
-    p.add_argument("--quick-model", default=_default_model,
-                   help="Quick-think model name. Default: "
-                        f"{_default_model} (override with "
+    p.add_argument("--quick-model", default=s.default_quick_model,
+                   help=f"Quick-think model name. Default: {s.default_quick_model} "
+                        "(override with --quick-model, saved Settings, or "
                         "$TRADINGAGENTS_DEFAULT_MODEL).")
     p.add_argument("--backend-url", default="http://127.0.0.1:11434/v1",
                    help="Override LLM backend URL. Default: local Ollama.")
     p.add_argument("--output-dir", default=str(SCAFFOLD / "runs"),
                    help="Where to write JSON/Markdown reports.")
-    p.add_argument("--depth", choices=("off", "lite", "deep"), default="lite",
+    p.add_argument("--depth", choices=("off", "lite", "deep"),
+                   default=s.default_run_depth,
                    help="Custom-agent depth. off=core 4 only; lite=+valuation"
                         "/simulation; deep=all 7 post-processing roles.")
     p.add_argument("--use-alpaca-data", action="store_true",
@@ -203,20 +211,21 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     # Trading-decision layer knobs (research only; never places orders).
     p.add_argument("--no-trade-plan", action="store_true",
                    help="Disable the read-only Trading Decision Layer.")
-    p.add_argument("--max-position-pct", type=float, default=None,
-                   help="Max position size cap in pct of portfolio. Default 3.0.")
-    p.add_argument("--max-risk-per-trade-pct", type=float, default=None,
-                   help="Max risk per trade in pct of portfolio. Default 0.5.")
-    p.add_argument("--min-reward-risk", type=float, default=None,
-                   help="Min reward/risk ratio to qualify as Trade candidate. Default 1.5.")
-    p.add_argument("--follow-up-days", type=int, default=None,
-                   help="Days until follow-up review on the plan. Default 7.")
+    p.add_argument("--max-position-pct", type=float, default=s.max_position_pct,
+                   help=f"Max position size cap (pct). Default {s.max_position_pct}.")
+    p.add_argument("--max-risk-per-trade-pct", type=float,
+                   default=s.max_risk_per_trade_pct,
+                   help=f"Max risk per trade (pct). Default {s.max_risk_per_trade_pct}.")
+    p.add_argument("--min-reward-risk", type=float, default=s.min_reward_risk,
+                   help=f"Min reward/risk ratio. Default {s.min_reward_risk}.")
+    p.add_argument("--follow-up-days", type=int, default=s.follow_up_days,
+                   help=f"Days until follow-up review. Default {s.follow_up_days}.")
     # English-only language guard. ``warn`` is the safe default — non-English
     # output is flagged in-line but the run still completes. ``translate``
     # routes Chinese passages through the configured Ollama model.
-    p.add_argument("--language", default="English",
-                   help="Output language for agent reports. Default: English.")
-    p.add_argument("--language-guard", default="warn",
+    p.add_argument("--language", default=s.language,
+                   help=f"Output language for agent reports. Default: {s.language}.")
+    p.add_argument("--language-guard", default=s.language_guard_mode,
                    choices=("off", "warn", "flag", "translate", "fail"),
                    help="How to handle Chinese / non-English output: off (no "
                         "guard), warn (default — log + append warning block), "
@@ -353,11 +362,12 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
 
 
 def cmd_retirement(args: argparse.Namespace) -> int:
-    tickers = (
-        [t.strip().upper() for t in args.tickers if t.strip()]
-        if args.tickers
-        else default_retirement_preset()
-    )
+    if args.tickers:
+        tickers = [t.strip().upper() for t in args.tickers if t.strip()]
+    else:
+        tickers = user_settings.resolve_retirement_tickers(
+            user_settings.load_settings()
+        )
     print(f"[one-go] retirement-fund batch: {tickers}")
     cfg = _build_yaml(
         tickers=tickers,
@@ -556,11 +566,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     # Resolve the deferred defaults *now*, after argparse has run, so
     # ``--trade-date`` / ``--default-trade-date`` track today's local
-    # date when the user did not pass an explicit value.
+    # date when the user did not pass an explicit value. Saved Settings
+    # with mode=explicit can pre-fill the date instead of today.
+    saved = user_settings.load_settings()
+    today = today_iso()
     if getattr(args, "trade_date", "OMITTED") is None:
-        args.trade_date = today_iso()
+        args.trade_date = user_settings.resolve_trade_date(saved, today)
     if getattr(args, "default_trade_date", "OMITTED") is None:
-        args.default_trade_date = today_iso()
+        args.default_trade_date = user_settings.resolve_trade_date(saved, today)
     handlers = {
         "setup": cmd_setup,
         "quote": cmd_quote,

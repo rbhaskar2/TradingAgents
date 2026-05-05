@@ -233,6 +233,14 @@ logs/
 # Per-run temp YAML configs left by scaffold/run_one_go.py if it crashes
 onego_*.yaml
 
+# Local user-defaults storage written by the Settings panel. The default
+# path is ~/.tradingagents/config.yaml (outside the repo); these entries
+# are defense-in-depth in case someone points
+# $TRADINGAGENTS_SETTINGS_FILE at a repo-local path.
+scaffold/config/local_settings.yaml
+scaffold/config/local_settings.yaml.tmp
+.tradingagents/
+
 # Real environment / secret files. Only the *.example variants are tracked.
 .env
 .env.local

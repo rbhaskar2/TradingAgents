@@ -76,6 +76,7 @@ PREFLIGHT_PY = SCAFFOLD / "preflight.py"
 # all three at once.
 sys.path.insert(0, str(SCAFFOLD))
 from _defaults import default_ollama_model  # noqa: E402
+import settings as user_settings  # noqa: E402
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — positions CSVs are small.
@@ -1181,6 +1182,7 @@ INDEX_HTML = """<!doctype html>
 <header>
   <h1>TradingAgents <span class=\"sub\">local control panel</span></h1>
   <p class=\"banner\">Local-only · 127.0.0.1 · read-only · no order placement</p>
+  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/settings\">Settings</a></nav>
 </header>
 
 <main>
@@ -1241,7 +1243,7 @@ INDEX_HTML = """<!doctype html>
                list=\"ollama-models\" autocomplete=\"off\">
       </label>
       <label>Quick model <span class=\"hint\" id=\"quick-model-hint\"></span>
-        <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"__DEFAULT_MODEL__\"
+        <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"__DEFAULT_QUICK_MODEL__\"
                list=\"ollama-models\" autocomplete=\"off\">
       </label>
     </div>
@@ -1352,6 +1354,16 @@ header h1 .sub { color: var(--muted); font-weight: 400; font-size: 14px; margin-
   font-size: 12px;
   color: var(--muted);
 }
+.navlinks {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.navlinks a {
+  color: var(--accent);
+  text-decoration: none;
+  margin-right: 4px;
+}
+.navlinks a:hover { text-decoration: underline; }
 main {
   max-width: 1100px;
   margin: 0 auto;
@@ -1562,6 +1574,35 @@ function setMode(mode) {
 }
 $('#mode').addEventListener('change', (e) => setMode(e.target.value));
 setMode($('#mode').value);
+
+// Pre-fill select fields from saved Settings — happens at page load so
+// the static `selected` markers in the HTML are overridden when the
+// user has saved a different default. Falls through silently if the
+// /api/settings endpoint is unavailable so the form still works.
+async function applySavedSettings() {
+  try {
+    const r = await fetch('/api/settings');
+    if (!r.ok) return;
+    const data = await r.json();
+    const s = (data && data.settings) || {};
+    const setSel = (id, value) => {
+      const el = $('#' + id) || document.querySelector('[name=' + id + ']');
+      if (!el || !value) return;
+      el.value = value;
+      if (el.tagName === 'SELECT' && el.value !== value) {
+        // value not in option list — leave default selected.
+        el.value = el.options[el.selectedIndex] ? el.options[el.selectedIndex].value : el.value;
+      }
+    };
+    setSel('mode', null);  // mode is not a setting
+    if (s.default_provider) setSel('provider', s.default_provider);
+    if (s.default_run_depth) setSel('depth', s.default_run_depth);
+    if (s.language) setSel('language', s.language);
+    if (s.language_guard_mode) setSel('language_guard', s.language_guard_mode);
+    setMode($('#mode').value);
+  } catch (_e) { /* non-fatal */ }
+}
+applySavedSettings();
 
 // --- CSV upload helpers ---------------------------------------------------
 // Always re-read the file from the input. The form's FileList is the
@@ -2078,6 +2119,198 @@ def render_markdown(text: str) -> str:
     return "\n".join(out)
 
 
+SETTINGS_HTML = """<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<title>Settings — TradingAgents</title>
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<link rel=\"stylesheet\" href=\"/static/style.css\">
+</head>
+<body>
+<header>
+  <h1>TradingAgents <span class=\"sub\">settings</span></h1>
+  <p class=\"banner\">Local-only · 127.0.0.1 · no secrets stored · file: <code>__SETTINGS_PATH__</code></p>
+  <nav class=\"navlinks\"><a href=\"/\">Run</a> · <a href=\"/settings\">Settings</a></nav>
+</header>
+<main>
+<section class=\"card\">
+  <h2>Defaults</h2>
+  <p class=\"hint\">These prefill the run form and seed CLI defaults when a flag is omitted.
+  CLI flags always override saved settings; settings override environment variables.
+  No API keys or .env contents are read or stored here.</p>
+  <form id=\"settingsForm\" autocomplete=\"off\">
+    <div class=\"grid\">
+      <label>Default provider
+        <select name=\"default_provider\" id=\"default_provider\"></select>
+      </label>
+      <label>Default run depth
+        <select name=\"default_run_depth\" id=\"default_run_depth\"></select>
+      </label>
+      <label>Default Ollama model
+        <input type=\"text\" name=\"default_ollama_model\" id=\"default_ollama_model\">
+      </label>
+      <label>Default deep model
+        <input type=\"text\" name=\"default_deep_model\" id=\"default_deep_model\">
+      </label>
+      <label>Default quick model
+        <input type=\"text\" name=\"default_quick_model\" id=\"default_quick_model\">
+      </label>
+      <label>Trade date mode
+        <select name=\"default_trade_date_mode\" id=\"default_trade_date_mode\"></select>
+      </label>
+      <label>Explicit trade date <span class=\"hint\">(used when mode = explicit)</span>
+        <input type=\"date\" name=\"default_trade_date\" id=\"default_trade_date\">
+      </label>
+      <label>Output language
+        <select name=\"language\" id=\"language\"></select>
+      </label>
+      <label>Language guard mode
+        <select name=\"language_guard_mode\" id=\"language_guard_mode\"></select>
+      </label>
+      <label>Retirement preset
+        <select name=\"retirement_preset\" id=\"retirement_preset\"></select>
+      </label>
+      <label class=\"full\">Custom retirement tickers <span class=\"hint\">(used when preset = custom; whitespace or comma separated)</span>
+        <input type=\"text\" name=\"custom_retirement_tickers\" id=\"custom_retirement_tickers\" placeholder=\"FXAIX FSPSX FXNAX\">
+      </label>
+      <label>Max position % <span class=\"hint\">(0–100)</span>
+        <input type=\"number\" step=\"0.1\" min=\"0\" max=\"100\" name=\"max_position_pct\" id=\"max_position_pct\">
+      </label>
+      <label>Max risk per trade % <span class=\"hint\">(0–100)</span>
+        <input type=\"number\" step=\"0.1\" min=\"0\" max=\"100\" name=\"max_risk_per_trade_pct\" id=\"max_risk_per_trade_pct\">
+      </label>
+      <label>Min reward / risk
+        <input type=\"number\" step=\"0.1\" min=\"0\" max=\"100\" name=\"min_reward_risk\" id=\"min_reward_risk\">
+      </label>
+      <label>Follow-up days <span class=\"hint\">(1–365)</span>
+        <input type=\"number\" step=\"1\" min=\"1\" max=\"365\" name=\"follow_up_days\" id=\"follow_up_days\">
+      </label>
+    </div>
+    <div class=\"row\">
+      <button type=\"submit\" class=\"primary\">Save settings</button>
+      <button type=\"button\" class=\"link\" id=\"resetBtn\">Reset to defaults</button>
+      <span id=\"settingsStatus\" class=\"hint\"></span>
+    </div>
+    <p id=\"settingsError\" class=\"error\" hidden></p>
+  </form>
+</section>
+</main>
+<footer>
+  <p>Education / research only — not financial advice.</p>
+</footer>
+<script>
+const $$$ = (sel) => document.querySelector(sel);
+const SELECT_FIELDS = {
+  default_provider: 'providers',
+  default_run_depth: 'depths',
+  default_trade_date_mode: 'trade_date_modes',
+  language: 'languages',
+  language_guard_mode: 'language_guard_modes',
+  retirement_preset: 'retirement_presets',
+};
+const TEXT_FIELDS = [
+  'default_ollama_model', 'default_deep_model', 'default_quick_model',
+  'default_trade_date', 'max_position_pct', 'max_risk_per_trade_pct',
+  'min_reward_risk', 'follow_up_days',
+];
+
+function fillSelect(id, options, current) {
+  const sel = document.getElementById(id);
+  sel.innerHTML = '';
+  for (const opt of options) {
+    const o = document.createElement('option');
+    o.value = opt; o.textContent = opt;
+    if (opt === current) o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+function applyToForm(s, schema) {
+  for (const [id, key] of Object.entries(SELECT_FIELDS)) {
+    fillSelect(id, schema[key] || [], s[id] ?? '');
+  }
+  for (const id of TEXT_FIELDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    const val = s[id];
+    el.value = val == null ? '' : val;
+  }
+  const tickers = Array.isArray(s.custom_retirement_tickers)
+    ? s.custom_retirement_tickers.join(' ') : (s.custom_retirement_tickers || '');
+  document.getElementById('custom_retirement_tickers').value = tickers;
+}
+
+function readForm() {
+  const out = {};
+  for (const id of Object.keys(SELECT_FIELDS)) {
+    out[id] = document.getElementById(id).value;
+  }
+  for (const id of TEXT_FIELDS) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    out[id] = el.value;
+  }
+  out.custom_retirement_tickers =
+    document.getElementById('custom_retirement_tickers').value;
+  return out;
+}
+
+async function loadSettings() {
+  const r = await fetch('/api/settings');
+  const data = await r.json();
+  applyToForm(data.settings, data.schema);
+  return data;
+}
+
+async function saveSettings() {
+  const status = $$$('#settingsStatus');
+  const errBox = $$$('#settingsError');
+  errBox.hidden = true; errBox.textContent = '';
+  status.textContent = 'saving…';
+  const payload = readForm();
+  const r = await fetch('/api/settings', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    status.textContent = '';
+    errBox.hidden = false; errBox.textContent = data.error || 'save failed';
+    return;
+  }
+  status.textContent = 'saved · ' + (data.path || '');
+  setTimeout(() => { status.textContent = ''; }, 4000);
+}
+
+async function resetSettings() {
+  const status = $$$('#settingsStatus');
+  status.textContent = 'resetting…';
+  const r = await fetch('/api/settings/reset', {method: 'POST'});
+  const data = await r.json();
+  if (!r.ok) {
+    status.textContent = '';
+    const errBox = $$$('#settingsError');
+    errBox.hidden = false; errBox.textContent = data.error || 'reset failed';
+    return;
+  }
+  await loadSettings();
+  status.textContent = 'reset to defaults';
+  setTimeout(() => { status.textContent = ''; }, 4000);
+}
+
+document.getElementById('settingsForm').addEventListener('submit', (ev) => {
+  ev.preventDefault(); saveSettings();
+});
+document.getElementById('resetBtn').addEventListener('click', resetSettings);
+loadSettings();
+</script>
+</body>
+</html>
+"""
+
+
 MARKDOWN_VIEWER = """<!doctype html>
 <html lang=\"en\"><head><meta charset=\"utf-8\">
 <title>__TITLE__ — TradingAgents</title>
@@ -2277,14 +2510,46 @@ class _Handler(BaseHTTPRequestHandler):
             # today's date the next time the page loads. The model
             # default is also re-resolved so changes to
             # $TRADINGAGENTS_DEFAULT_MODEL take effect on the next GET.
-            current = self.default_trade_date or today_iso()
-            current_model = default_ollama_model()
+            # Saved settings (if any) take precedence over env defaults.
+            saved = user_settings.load_settings()
+            today = today_iso()
+            current = user_settings.resolve_trade_date(
+                saved, self.default_trade_date or today,
+            )
             html_body = (
                 INDEX_HTML
                 .replace("__DEFAULT_DATE__", html.escape(current))
-                .replace("__DEFAULT_MODEL__", html.escape(current_model))
+                .replace("__DEFAULT_MODEL__", html.escape(saved.default_deep_model))
+                .replace("__DEFAULT_QUICK_MODEL__", html.escape(saved.default_quick_model))
+                .replace("__DEFAULT_PROVIDER__", html.escape(saved.default_provider))
+                .replace("__DEFAULT_DEPTH__", html.escape(saved.default_run_depth))
+                .replace("__DEFAULT_LANGUAGE__", html.escape(saved.language))
+                .replace("__DEFAULT_LANGUAGE_GUARD__", html.escape(saved.language_guard_mode))
             )
             self._send_text(HTTPStatus.OK, html_body, "text/html")
+            return
+        if path == "/settings" or path == "/settings/":
+            html_body = SETTINGS_HTML.replace(
+                "__SETTINGS_PATH__", html.escape(str(user_settings.settings_path()))
+            )
+            self._send_text(HTTPStatus.OK, html_body, "text/html")
+            return
+        if path == "/api/settings":
+            saved = user_settings.load_settings()
+            self._send_json(HTTPStatus.OK, {
+                "settings": saved.to_dict(),
+                "path": str(user_settings.settings_path()),
+                "version": user_settings.SETTINGS_VERSION,
+                "fallback": user_settings.Settings.fallback().to_dict(),
+                "schema": {
+                    "providers": list(user_settings.ALLOWED_PROVIDERS),
+                    "depths": list(user_settings.ALLOWED_DEPTHS),
+                    "languages": list(user_settings.ALLOWED_LANGUAGES),
+                    "language_guard_modes": list(user_settings.ALLOWED_LANGUAGE_GUARD_MODES),
+                    "trade_date_modes": list(user_settings.ALLOWED_TRADE_DATE_MODES),
+                    "retirement_presets": list(user_settings.ALLOWED_RETIREMENT_PRESETS),
+                },
+            })
             return
         if path == "/static/style.css":
             self._send_text(HTTPStatus.OK, STYLE_CSS, "text/css")
@@ -2409,6 +2674,57 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, preview)
             return
 
+        # Settings: save + reset.
+        if path == "/api/settings":
+            ctype = self.headers.get("Content-Type", "")
+            clen = int(self.headers.get("Content-Length") or 0)
+            if clen <= 0 or clen > 64 * 1024:  # settings payloads are tiny
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"error": "request too large or empty"})
+                return
+            body = self.rfile.read(clen)
+            try:
+                if "application/json" in ctype:
+                    payload = json.loads(body.decode("utf-8"))
+                elif "application/x-www-form-urlencoded" in ctype:
+                    payload = {
+                        k: v[0] if v else ""
+                        for k, v in parse_qs(body.decode("utf-8")).items()
+                    }
+                else:
+                    self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                                    {"error": "expected application/json"})
+                    return
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": f"parse failed: {exc}"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "settings payload must be an object"})
+                return
+            try:
+                validated = user_settings.validate_settings(payload)
+                p = user_settings.save_settings(validated)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "settings": validated.to_dict(),
+                "path": str(p),
+            })
+            return
+
+        if path == "/api/settings/reset":
+            fallback = user_settings.reset_settings()
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "settings": fallback.to_dict(),
+                "path": str(user_settings.settings_path()),
+            })
+            return
+
         # Cancel a job — POST /api/jobs/{id}/cancel.
         m = re.match(r"^/api/jobs/([A-Za-z0-9]+)/cancel/?$", path)
         if m:
@@ -2470,27 +2786,32 @@ class _Handler(BaseHTTPRequestHandler):
 
 def build_job_from_form(form: dict) -> Job:
     """Validate the submitted form and produce a Job ready to submit."""
+    saved = user_settings.load_settings()
     mode = validate_choice(_get(form, "mode", default="single"),
                            _ALLOWED_MODES, "mode")
-    depth = validate_choice(_get(form, "depth", default="lite"),
+    depth = validate_choice(_get(form, "depth", default=saved.default_run_depth),
                             _ALLOWED_DEPTHS, "depth")
-    provider = validate_choice(_get(form, "provider", default="ollama"),
+    provider = validate_choice(_get(form, "provider", default=saved.default_provider),
                                _ALLOWED_PROVIDERS, "provider")
-    trade_date = validate_trade_date(_get(form, "trade_date", default=today_iso()))
-    _model_default = default_ollama_model()
-    deep_model = validate_model(_get(form, "deep_model", default=_model_default),
-                                "deep-model")
-    quick_model = validate_model(_get(form, "quick_model", default=_model_default),
-                                 "quick-model")
+    trade_date = validate_trade_date(_get(
+        form, "trade_date",
+        default=user_settings.resolve_trade_date(saved, today_iso()),
+    ))
+    deep_model = validate_model(
+        _get(form, "deep_model", default=saved.default_deep_model),
+        "deep-model")
+    quick_model = validate_model(
+        _get(form, "quick_model", default=saved.default_quick_model),
+        "quick-model")
     dry_run = _truthy(_get(form, "dry_run", default=""))
     raw_tickers = _get(form, "tickers", default="")
     tickers = parse_tickers(raw_tickers) if raw_tickers else []
     language = validate_choice(
-        _get(form, "language", default="English"),
+        _get(form, "language", default=saved.language),
         _ALLOWED_LANGUAGES, "language",
     )
     language_guard = validate_choice(
-        _get(form, "language_guard", default="warn"),
+        _get(form, "language_guard", default=saved.language_guard_mode),
         _ALLOWED_LANGUAGE_GUARD_MODES, "language-guard",
     )
 
