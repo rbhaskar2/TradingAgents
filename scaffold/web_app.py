@@ -334,6 +334,10 @@ _ALLOWED_DEPTHS = {"off", "lite", "deep"}
 _ALLOWED_MODES = {
     "single", "multi", "portfolio", "retirement", "retirement-funds",
 }
+# Language defaults for the UI. We only expose a small set; users who
+# need anything else can still drive the CLI directly.
+_ALLOWED_LANGUAGES = {"English", "中文", "Español", "日本語", "Français"}
+_ALLOWED_LANGUAGE_GUARD_MODES = {"off", "warn", "flag", "translate", "fail"}
 
 
 def validate_choice(value: str, allowed: Iterable[str], label: str) -> str:
@@ -384,6 +388,16 @@ def build_command(form: dict, *, csv_path: Path | None, output_dir: Path) -> lis
         "--deep-model", deep_model,
         "--quick-model", quick_model,
         "--output-dir", str(output_dir),
+        # Default the local UI to English-only output with the language
+        # guard in ``warn`` mode. Users running Ollama / Qwen locally
+        # otherwise see Chinese text bleed into the report; the guard
+        # appends a clear warning block so the issue is impossible to
+        # miss in the rendered Markdown.
+        "--language", validate_choice(
+            form.get("language") or "English", _ALLOWED_LANGUAGES, "language"),
+        "--language-guard", validate_choice(
+            form.get("language_guard") or "warn",
+            _ALLOWED_LANGUAGE_GUARD_MODES, "language-guard"),
     ]
     if form.get("dry_run"):
         common.append("--dry-run")
@@ -1181,6 +1195,24 @@ INDEX_HTML = """<!doctype html>
       </label>
       <label>Trade date
         <input type=\"date\" name=\"trade_date\" id=\"trade_date\" value=\"__DEFAULT_DATE__\">
+      </label>
+      <label>Output language
+        <select name=\"language\">
+          <option value=\"English\" selected>English (default)</option>
+          <option value=\"中文\">中文</option>
+          <option value=\"Español\">Español</option>
+          <option value=\"日本語\">日本語</option>
+          <option value=\"Français\">Français</option>
+        </select>
+      </label>
+      <label>Language guard
+        <select name=\"language_guard\">
+          <option value=\"warn\" selected>warn — flag Chinese with warning block (default)</option>
+          <option value=\"translate\">translate — auto-translate via local Ollama</option>
+          <option value=\"flag\">flag — silent warning block</option>
+          <option value=\"fail\">fail — abort run on non-English output</option>
+          <option value=\"off\">off — disable guard</option>
+        </select>
       </label>
       <label>Deep model <span class=\"hint\" id=\"deep-model-hint\"></span>
         <input type=\"text\" name=\"deep_model\" id=\"deep_model\" value=\"qwen2.5:14b\"
@@ -2413,6 +2445,14 @@ def build_job_from_form(form: dict) -> Job:
     dry_run = _truthy(_get(form, "dry_run", default=""))
     raw_tickers = _get(form, "tickers", default="")
     tickers = parse_tickers(raw_tickers) if raw_tickers else []
+    language = validate_choice(
+        _get(form, "language", default="English"),
+        _ALLOWED_LANGUAGES, "language",
+    )
+    language_guard = validate_choice(
+        _get(form, "language_guard", default="warn"),
+        _ALLOWED_LANGUAGE_GUARD_MODES, "language-guard",
+    )
 
     csv_path: Path | None = None
     if mode in ("portfolio", "retirement-funds"):
@@ -2438,6 +2478,8 @@ def build_job_from_form(form: dict) -> Job:
             "quick_model": quick_model,
             "dry_run": dry_run,
             "tickers": tickers,
+            "language": language,
+            "language_guard": language_guard,
         },
         csv_path=csv_path,
         output_dir=RUNS_DIR,

@@ -880,5 +880,18 @@ def render_markdown_card(plan: dict[str, Any]) -> str:
 def write_trade_plan(plan: dict[str, Any], json_path: Path) -> Path:
     """Write the plan to disk as JSON. Returns the path."""
     json_path.parent.mkdir(parents=True, exist_ok=True)
+    # Run the English-only language guard over the plan dict before
+    # writing. The trading-decision layer is mostly numeric, but the
+    # ``rationale``, ``inputs.notes``, and ``narrative`` fields can pick
+    # up Chinese fragments from upstream agents (notably Ollama / Qwen)
+    # — the guard either translates or appends a clearly-labelled
+    # warning.
+    try:
+        from language_guard import GuardConfig, apply_guard
+
+        guard_cfg = GuardConfig.from_env_and_yaml({})
+        plan, _ = apply_guard(plan, guard_cfg, label=json_path.name)
+    except Exception:
+        pass
     json_path.write_text(json.dumps(plan, indent=2, default=str), encoding="utf-8")
     return json_path

@@ -45,6 +45,10 @@ from custom_agents import (  # noqa: E402  (import-after-sys.path tweak)
     CUSTOM_ROLE_REGISTRY,
     run_custom_agents,
 )
+from language_guard import (  # noqa: E402
+    GuardConfig,
+    apply_guard,
+)
 from trading_decision import (  # noqa: E402
     DecisionConfig,
     build_trade_plan,
@@ -74,6 +78,9 @@ class RunSpec:
     # Trading-decision layer toggle + thresholds. None = use defaults.
     trading_decision_enabled: bool
     trading_decision_config: DecisionConfig
+    # English-only language guard configuration. Defaults to ``warn`` mode
+    # so non-English output is flagged but never silently corrupts a run.
+    language_guard: GuardConfig
 
 
 def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
@@ -154,6 +161,24 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
     td_enabled = bool(td_block.get("enabled", True))
     td_cfg = DecisionConfig.from_yaml_block(td_block)
 
+    lang_block = yaml_cfg.get("language_guard") or {}
+    if not isinstance(lang_block, dict):
+        sys.stderr.write(
+            f"[scaffold] language_guard must be a mapping; "
+            f"got {type(lang_block).__name__}. Ignoring.\n"
+        )
+        lang_block = {}
+    # Default the Ollama URL of the guard to whatever the user already
+    # configured for the LLM backend, so translation hits the same server
+    # the rest of the run is using.
+    if "ollama_url" not in lang_block and cfg.get("backend_url"):
+        lang_block["ollama_url"] = cfg["backend_url"]
+    if "ollama_model" not in lang_block:
+        lang_block["ollama_model"] = (
+            cfg.get("quick_think_llm") or cfg.get("deep_think_llm") or "qwen2.5:14b"
+        )
+    lang_guard_cfg = GuardConfig.from_env_and_yaml(lang_block)
+
     spec = RunSpec(
         tickers=list(run.get("tickers", ["NVDA"])),
         trade_date=str(run.get("trade_date", "2024-05-10")),
@@ -167,6 +192,7 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
         simulation_config=dict(sim_block),
         trading_decision_enabled=td_enabled,
         trading_decision_config=td_cfg,
+        language_guard=lang_guard_cfg,
     )
     return cfg, spec
 
@@ -583,6 +609,11 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                     "enabled": spec.trading_decision_enabled,
                     "config": spec.trading_decision_config.as_dict(),
                 },
+                "language_guard": {
+                    "mode": spec.language_guard.mode,
+                    "ollama_model": spec.language_guard.ollama_model,
+                    "ollama_url": spec.language_guard.ollama_url,
+                },
             },
             indent=2,
         ))
@@ -717,6 +748,34 @@ def run(config_path: Path, dry_run: bool = False) -> int:
                 payload["alpaca"]["error"] = alpaca_block["error"]
         if trade_plan is not None:
             payload["trading_decision"] = trade_plan
+
+        # Run the English-only language guard over the full payload
+        # before writing anything to disk. ``warn`` is the default and
+        # only appends a clearly-labelled warning block when CJK text is
+        # found; ``translate`` calls Ollama; ``fail`` aborts the run.
+        try:
+            payload, guard_diag = apply_guard(
+                payload, spec.language_guard, label=f"{ticker}.payload"
+            )
+        except Exception as exc:  # noqa: BLE001 — guard must be defensive
+            print(
+                f"[scaffold] language_guard failed for {ticker}: {exc!r}",
+                file=sys.stderr,
+            )
+            guard_diag = []
+            if spec.language_guard.mode == "fail":
+                rc = 1
+                continue
+        if guard_diag:
+            payload["language_guard"] = {
+                "mode": spec.language_guard.mode,
+                "sections": guard_diag,
+            }
+            # Reflect any sanitization back into ``reports`` so the
+            # Markdown rendering picks up translated/flagged text.
+            if isinstance(payload.get("reports"), dict):
+                reports = payload["reports"]
+
         with open(out_json, "w") as f:
             json.dump(payload, f, indent=2, default=str)
         print(f"[scaffold] wrote {_display_path(out_json)}")

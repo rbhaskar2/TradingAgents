@@ -56,6 +56,21 @@ checkpoint_enabled: false
 # Internal agent debate stays in English regardless.
 output_language: "English"
 
+# English-only language guard. Detects CJK / Chinese characters in agent
+# output and either warns, flags with a warning block, translates back to
+# English via the configured Ollama model, or fails the run. Modes:
+#   - off:        disable
+#   - warn:       log warning + append warning block (default)
+#   - flag:       silent warning block (no log)
+#   - translate:  attempt translation via Ollama; falls back to flag
+#   - fail:       abort the run on detection (CI-friendly)
+language_guard:
+  mode: "warn"
+  # Optional Ollama overrides for ``translate`` mode. Defaults to the
+  # quick-think model and ``llm.backend_url`` from above.
+  # ollama_model: "qwen2.5:14b"
+  # ollama_url:   "http://127.0.0.1:11434/v1"
+
 # Custom post-processing roles. These run AFTER the LangGraph completes,
 # using the same LLM provider/model configured above. They produce extra
 # Markdown sections in the report and extra entries under reports.* in
