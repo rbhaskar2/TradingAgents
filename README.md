@@ -342,6 +342,68 @@ python scaffold/options_analyzer.py --ticker NVDA --expiration nearest \
     --strategies covered_call,cash_secured_put
 ```
 
+#### Beginner's guide — never traded options before?
+
+> ⚠️ **Options can lose money very quickly.** A short-dated option can
+> go to zero in a single day even when nothing dramatic happens to the
+> stock. Read the tutorial below before you run the analyzer for real.
+
+The Options Analyzer ships with a **Beginner mode** that is **ON by
+default**. It adds:
+
+1. A plain-English options tutorial (calls, puts, strike, expiration,
+   premium, bid/ask, open interest, volume, IV / expected move,
+   covered calls, cash-secured puts, assignment risk, why options
+   can lose money fast) at the top of every report.
+2. **Hints** next to each major metric — expected move, put/call
+   ratio, liquidity score, bid/ask spread, OI, volume, premium yield,
+   breakeven, annualized yield — so you know how to interpret the
+   number you are looking at.
+3. **Action items** scattered through the relevant sections (e.g.
+   "Avoid illiquid contracts with wide spreads", "Check earnings date
+   before selling options", "Paper trade first").
+4. A final **Beginner Decision Checklist** — eight boxes to tick
+   before treating any candidate as actionable.
+5. A collapsible **Options Tutorial panel** in the web UI under the
+   options form (mode = `options`).
+
+How a beginner should run it on macOS:
+
+```bash
+# 1. Switch to the branch with the beginner tutorial
+git fetch origin
+git checkout options-beginner-tutorial
+
+# 2. Restart the local web UI so the new tutorial panel renders
+python scaffold/run_one_go.py ui --host 127.0.0.1 --port 8765
+# (or: make ui)
+
+# 3. Browse to http://127.0.0.1:8765
+#    - pick mode = "options"
+#    - enter ONE ticker you already understand as a stock (e.g. AAPL)
+#    - leave Expiration on "nearest" until you're comfortable
+#    - leave Beginner mode CHECKED — this gives you the full tutorial
+#    - read the Options Tutorial panel BEFORE submitting
+#    - click Submit, then open the Markdown report in the Reports list
+```
+
+CLI equivalent:
+
+```bash
+# Beginner mode is the default — no flag needed.
+python scaffold/run_one_go.py options AAPL --expiration nearest
+
+# Power users can opt out with --no-beginner once they don't need
+# the tutorial / checklist anymore:
+python scaffold/run_one_go.py options AAPL --no-beginner
+```
+
+**What the analyzer does NOT do** — it does not place orders, does not
+recommend a specific contract, and does not connect to a broker. Every
+candidate row is labelled "candidate to review", not "buy". Use the
+report as a research artifact. Discuss with someone qualified before
+acting. **Paper trade first.**
+
 ### Settings panel (web UI)
 
 The local web UI ships with a Settings page (`http://127.0.0.1:8765/settings`)

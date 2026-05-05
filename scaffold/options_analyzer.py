@@ -973,7 +973,34 @@ def _quote_row(q: OptionQuote | None) -> str:
     )
 
 
-def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
+def render_markdown(
+    result: AnalysisResult,
+    *,
+    title: str | None = None,
+    beginner: bool = True,
+) -> str:
+    """Render the analysis as Markdown.
+
+    ``beginner`` (default True) prepends the plain-English options
+    tutorial, sprinkles per-metric hints next to each major number, and
+    appends a Beginner Decision Checklist at the end. Action items
+    appear in every relevant section regardless of ``beginner`` so the
+    educational guardrails are never dropped.
+    """
+    try:
+        # Imported lazily so the rest of the module still works if
+        # someone is using options_analyzer as a library outside the
+        # scaffold package.
+        from options_tutorial import (  # type: ignore[import-not-found]
+            action_items_for, metric_hint, render_checklist_markdown,
+            render_tutorial_markdown,
+        )
+    except Exception:  # pragma: no cover - defensive
+        action_items_for = lambda _s: []  # type: ignore[assignment]
+        metric_hint = lambda _n: None  # type: ignore[assignment]
+        render_checklist_markdown = lambda: ""  # type: ignore[assignment]
+        render_tutorial_markdown = lambda: ""  # type: ignore[assignment]
+
     out: list[str] = []
     title = title or f"Options Analyzer — {result.ticker}"
     out.append(f"# {title}")
@@ -984,6 +1011,16 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
         "placement._"
     )
     out.append("")
+    if beginner:
+        out.append("> **Beginner mode is ON.** Plain-English explanations, "
+                   "action items, and a decision checklist are included.")
+        out.append("")
+        # Standalone tutorial section first so a brand-new reader is
+        # not staring at a chain table they cannot interpret.
+        out.append(render_tutorial_markdown())
+        out.append("")
+        out.append("---")
+        out.append("")
 
     # --- Summary ---
     out.append("## Summary")
@@ -1013,6 +1050,11 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
         for w in result.warnings:
             out.append(f"- {w}")
         out.append("")
+        for ai in action_items_for("data_unavailable"):
+            out.append(f"> {ai}")
+        if beginner:
+            out.append("")
+            out.append(render_checklist_markdown())
         return "\n".join(out)
 
     # --- Expirations ---
@@ -1048,6 +1090,10 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
     if "expected_move" in result.strategies_run:
         out.append("## Expected Move (Straddle)")
         out.append("")
+        hint = metric_hint("expected_move")
+        if hint:
+            out.append(f"> _What this means:_ {hint}")
+            out.append("")
         if result.expected_move is None:
             out.append(
                 "_data unavailable — ATM straddle mid could not be "
@@ -1066,11 +1112,17 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
                 f"{_fmt_money(em['lower'])} – {_fmt_money(em['upper'])}"
             )
             out.append(f"- Method: {em['method']}")
+        for ai in action_items_for("expected_move"):
+            out.append(f"> {ai}")
         out.append("")
 
     # --- Totals / Put-Call ratio ---
     out.append("## Chain Totals & Put/Call Ratio")
     out.append("")
+    hint = metric_hint("put_call_ratio")
+    if hint:
+        out.append(f"> _What this means:_ {hint}")
+        out.append("")
     t = result.totals
     out.append(f"- Calls: {t['calls']['count']} strikes · volume "
                f"{_fmt_int(t['calls']['volume'])} · OI "
@@ -1093,6 +1145,14 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
     # --- Liquidity ---
     out.append("## Liquidity")
     out.append("")
+    hint_score = metric_hint("liquidity_score")
+    hint_spread = metric_hint("bid_ask_spread")
+    if hint_score:
+        out.append(f"> _What this means:_ {hint_score}")
+    if hint_spread:
+        out.append(f"> _Bid/ask spread:_ {hint_spread}")
+    if hint_score or hint_spread:
+        out.append("")
     lq = result.liquidity
     out.append("| Side | Rows | Tight spreads (≤10%) | Wide spreads (≥25%) "
                "| Zero-vol rows | Zero-OI rows |")
@@ -1103,6 +1163,9 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
             f"| {label} | {row['rows']} | {row['tight_spreads']} | "
             f"{row['wide_spreads']} | {row['zero_volume']} | {row['zero_oi']} |"
         )
+    out.append("")
+    for ai in action_items_for("liquidity"):
+        out.append(f"> {ai}")
     out.append("")
 
     # --- Covered calls ---
@@ -1115,6 +1178,18 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
             "same yield repeats across the year. Opportunity-cost warning: "
             "if the stock rallies past the strike, upside is capped."
         )
+        out.append("")
+        out.append(
+            "_The rows below are **candidates to review**, not buy "
+            "recommendations. Sorting reflects yield × liquidity, not "
+            "your personal risk tolerance._"
+        )
+        out.append("")
+        for hint_name in ("premium_yield", "breakeven", "annualized_yield",
+                          "iv", "open_interest", "volume"):
+            h = metric_hint(hint_name)
+            if h:
+                out.append(f"> _{hint_name.replace('_', ' ').title()}:_ {h}")
         out.append("")
         if not result.covered_calls:
             out.append("_No candidates — chain empty, no OTM calls with mid, "
@@ -1137,6 +1212,8 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
                     f"{_fmt_int(c.volume)} | {_fmt_int(c.open_interest)} | "
                     f"{c.liquidity_score}/100 | {notes} |"
                 )
+        for ai in action_items_for("covered_call"):
+            out.append(f"> {ai}")
         out.append("")
 
     # --- Cash-secured puts ---
@@ -1149,6 +1226,18 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
             "If assigned, breakeven = strike − premium; be willing to "
             "own shares at that cost basis."
         )
+        out.append("")
+        out.append(
+            "_The rows below are **candidates to review**, not buy "
+            "recommendations. Be willing to OWN the stock at the strike "
+            "before treating any row as actionable._"
+        )
+        out.append("")
+        for hint_name in ("premium_yield", "breakeven", "annualized_yield",
+                          "iv", "open_interest", "volume"):
+            h = metric_hint(hint_name)
+            if h:
+                out.append(f"> _{hint_name.replace('_', ' ').title()}:_ {h}")
         out.append("")
         if not result.cash_secured_puts:
             out.append("_No candidates — chain empty, no OTM puts with mid, "
@@ -1171,6 +1260,8 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
                     f"{_fmt_int(c.volume)} | {_fmt_int(c.open_interest)} | "
                     f"{c.liquidity_score}/100 | {notes} |"
                 )
+        for ai in action_items_for("cash_secured_put"):
+            out.append(f"> {ai}")
         out.append("")
 
     # --- Unusual activity ---
@@ -1183,6 +1274,10 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
             "Not a predictive signal — treat as a research hint only."
         )
         out.append("")
+        h = metric_hint("vol_oi_ratio")
+        if h:
+            out.append(f"> _What this means:_ {h}")
+            out.append("")
         if not result.unusual:
             out.append("_No strikes met the unusual-activity threshold._")
         else:
@@ -1195,6 +1290,8 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
                     f"{_fmt_int(f.volume)} | {_fmt_int(f.open_interest)} | "
                     f"{ratio} | {_fmt_iv(f.implied_vol)} | {f.note} |"
                 )
+        for ai in action_items_for("unusual_activity"):
+            out.append(f"> {ai}")
         out.append("")
 
     # --- Warnings / notes ---
@@ -1210,6 +1307,18 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
     for n in result.notes:
         out.append(f"- {n}")
     out.append("")
+
+    # Always include the general action items — even when beginner mode
+    # is off — so the educational guardrail never disappears.
+    out.append("## Action items (research-only)")
+    out.append("")
+    for ai in action_items_for("general"):
+        out.append(f"- {ai}")
+    out.append("")
+
+    if beginner:
+        out.append(render_checklist_markdown())
+
     out.append("---")
     out.append(
         "_No trades placed. No Greeks / factor loadings / dark-pool signals "
@@ -1218,7 +1327,30 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
     return "\n".join(out)
 
 
-def render_json(result: AnalysisResult) -> str:
+def render_json(result: AnalysisResult, *, beginner: bool = True) -> str:
+    """Render the analysis as JSON.
+
+    When ``beginner`` is True (default) the payload also contains a
+    ``beginner`` block with metric hints, action items, and the decision
+    checklist. The schema is unchanged for downstream consumers — the
+    block is purely additive and namespaced under one key.
+    """
+    try:
+        from options_tutorial import (  # type: ignore[import-not-found]
+            ACTION_ITEMS, BEGINNER_CHECKLIST, BEFORE_YOU_RUN,
+            HOW_TO_READ_THE_REPORT, METRIC_HINTS, TUTORIAL_INTRO,
+            TUTORIAL_SECTIONS, WHAT_NOT_TO_DO,
+        )
+    except Exception:  # pragma: no cover - defensive
+        ACTION_ITEMS = {}
+        BEGINNER_CHECKLIST = []
+        BEFORE_YOU_RUN = []
+        HOW_TO_READ_THE_REPORT = []
+        METRIC_HINTS = {}
+        TUTORIAL_INTRO = ""
+        TUTORIAL_SECTIONS = []
+        WHAT_NOT_TO_DO = []
+
     payload: dict[str, Any] = {
         "schema": "options-analyzer/v1",
         "generated_at": datetime.now(timezone.utc).strftime(
@@ -1246,6 +1378,17 @@ def render_json(result: AnalysisResult) -> str:
         "notes": list(result.notes),
         "data_ok": result.data_ok,
     }
+    if beginner:
+        payload["beginner"] = {
+            "intro": TUTORIAL_INTRO,
+            "sections": list(TUTORIAL_SECTIONS),
+            "before_you_run": list(BEFORE_YOU_RUN),
+            "how_to_read_the_report": list(HOW_TO_READ_THE_REPORT),
+            "what_not_to_do": list(WHAT_NOT_TO_DO),
+            "metric_hints": dict(METRIC_HINTS),
+            "action_items": {k: list(v) for k, v in ACTION_ITEMS.items()},
+            "decision_checklist": list(BEGINNER_CHECKLIST),
+        }
     return json.dumps(_scrub(payload), indent=2, sort_keys=True,
                       default=_json_default, allow_nan=False)
 
@@ -1289,6 +1432,7 @@ def run_cli(
     provider: OptionsProvider | None = None,
     top_n: int = 5,
     title: str | None = None,
+    beginner: bool = True,
 ) -> dict:
     """Run ``analyze`` and write Markdown + JSON reports under output_dir.
 
@@ -1311,8 +1455,8 @@ def run_cli(
     md_path = out_dir / f"options_analyzer_{stem}_{stamp}.md"
     json_path = out_dir / f"options_analyzer_{stem}_{stamp}.json"
 
-    md_text = render_markdown(result, title=title)
-    json_text = render_json(result)
+    md_text = render_markdown(result, title=title, beginner=beginner)
+    json_text = render_json(result, beginner=beginner)
 
     # Apply the language guard — the analyzer itself is fully English and
     # deterministic but user-facing tickers / feeds might inject CJK.
@@ -1371,6 +1515,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="Max candidates per strategy. Default: 5.")
     p.add_argument("--title", default=None,
                    help="Override the Markdown report title.")
+    p.add_argument("--no-beginner", action="store_true",
+                   help="Skip the beginner tutorial / checklist content "
+                        "in the Markdown / JSON output. Default is ON.")
     args = p.parse_args(argv)
 
     out_dir = (Path(args.output_dir).expanduser().resolve()
@@ -1383,6 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
             strategies=validate_strategies(args.strategies),
             top_n=args.top_n,
             title=args.title,
+            beginner=not args.no_beginner,
         )
     except ValueError as exc:
         print(f"[options_analyzer] {exc}")

@@ -484,6 +484,12 @@ def build_command(form: dict, *, csv_path: Path | None, output_dir: Path) -> lis
                 "--output-dir", str(output_dir)]
         if strategy_list:
             cmd += ["--strategy", ",".join(strategy_list)]
+        # Beginner mode is the default; only pass --no-beginner when the
+        # caller explicitly opts out. Truthy values + missing key both
+        # leave the tutorial / checklist in the report.
+        beginner = form.get("beginner", True)
+        if beginner is False or str(beginner).lower() in ("0", "false", "no", "off"):
+            cmd += ["--no-beginner"]
     else:  # pragma: no cover — validate_choice already raised
         raise ValueError(f"unsupported mode: {mode}")
 
@@ -1299,7 +1305,15 @@ INDEX_HTML = """<!doctype html>
         <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"cash_secured_put\" checked> cash-secured put</label>
         <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"unusual_activity\" checked> unusual activity</label>
       </fieldset>
+      <label class=\"check\"><input type=\"checkbox\" name=\"beginner\" id=\"options-beginner\" value=\"1\" checked>
+        Beginner mode — include plain-English tutorial, hints, action items, and a decision checklist (recommended)
+      </label>
       <p class=\"hint\">Single ticker only. Provider, depth, and language settings are ignored — the analyzer is fully deterministic.</p>
+
+      <details class=\"options-tutorial-panel\" id=\"options-tutorial-panel\">
+        <summary>Options Tutorial — never traded options? read this first.</summary>
+        __OPTIONS_TUTORIAL_HTML__
+      </details>
     </div>
 
     <label class=\"full\" id=\"csv-row\">CSV upload <span class=\"hint\">(portfolio or retirement-funds mode — max 5 MB)</span>
@@ -1402,6 +1416,34 @@ header h1 .sub { color: var(--muted); font-weight: 400; font-size: 14px; margin-
   margin: 6px 0 0;
   font-size: 12px;
   color: var(--muted);
+}
+.options-tutorial-panel {
+  margin-top: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.options-tutorial-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+.options-tutorial-panel .options-tutorial { margin-top: 10px; }
+.options-tutorial-panel h3 { margin: 12px 0 4px; font-size: 14px; }
+.options-tutorial-panel p { margin: 6px 0; }
+.options-tutorial-panel ul { margin: 4px 0 8px 18px; }
+.options-tutorial-panel dl.glossary dt {
+  font-weight: 600; margin-top: 6px;
+}
+.options-tutorial-panel dl.glossary dd {
+  margin: 0 0 4px 14px; color: var(--muted);
+}
+.options-tutorial-panel .disclaimer {
+  margin-top: 10px;
+  color: var(--muted);
+  font-style: italic;
+  font-size: 12px;
 }
 .options-strats {
   border: 1px solid var(--border);
@@ -2592,6 +2634,14 @@ class _Handler(BaseHTTPRequestHandler):
             current = user_settings.resolve_trade_date(
                 saved, self.default_trade_date or today,
             )
+            try:
+                import options_tutorial as _ot  # type: ignore[import-not-found]
+                tutorial_html = _ot.render_html_panel()
+            except Exception:
+                tutorial_html = (
+                    "<p>Options tutorial content unavailable — see "
+                    "scaffold/options_tutorial.py.</p>"
+                )
             html_body = (
                 INDEX_HTML
                 .replace("__DEFAULT_DATE__", html.escape(current))
@@ -2601,6 +2651,7 @@ class _Handler(BaseHTTPRequestHandler):
                 .replace("__DEFAULT_DEPTH__", html.escape(saved.default_run_depth))
                 .replace("__DEFAULT_LANGUAGE__", html.escape(saved.language))
                 .replace("__DEFAULT_LANGUAGE_GUARD__", html.escape(saved.language_guard_mode))
+                .replace("__OPTIONS_TUTORIAL_HTML__", tutorial_html)
             )
             self._send_text(HTTPStatus.OK, html_body, "text/html")
             return
@@ -2942,6 +2993,7 @@ def build_job_from_form(form: dict) -> Job:
             "language_guard": language_guard,
             "expiration": _get(form, "expiration", default="nearest"),
             "strategies": strategies_list,
+            "beginner": form.get("beginner") not in (None, "", "0", 0, False),
         },
         csv_path=csv_path,
         output_dir=RUNS_DIR,
