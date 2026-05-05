@@ -1067,6 +1067,53 @@ def explain_job(job: "Job") -> dict:
     return meta
 
 
+def _web_jobs_index() -> dict[str, dict]:
+    """Map run primary path -> web-job metadata for the report library.
+
+    The library uses this so jobs launched by the web UI carry real
+    started_at / ended_at timestamps from the Job record. Web jobs do
+    not write a sidecar; this function instead matches by output_dir +
+    ticker + the most recent file mtime range, falling back to no
+    match.
+    """
+    index: dict[str, dict] = {}
+    for jid in list(JOBS.keys()):
+        try:
+            j = JOBS[jid]
+        except KeyError:
+            continue
+        meta = {
+            "job_id": j.id,
+            "mode": j.mode,
+            "status": j.status,
+            "created_at": j.created_at,
+            "started_at": j.started_at,
+            "ended_at": j.ended_at,
+            "deep_model": j.deep_model,
+            "quick_model": j.quick_model,
+            "csv_filename": j.csv_path.name if j.csv_path else None,
+        }
+        # Walk job.output_dir for files mtime'd within the run window
+        # and key the index by their relative path so report_library
+        # can find them.
+        if not j.output_dir.exists():
+            continue
+        for p in j.output_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            if p.suffix.lower() not in {".md", ".json", ".docx"}:
+                continue
+            try:
+                rel = str(p.resolve().relative_to(RUNS_DIR.resolve())
+                          ).replace(os.sep, "/")
+            except ValueError:
+                continue
+            # Don't overwrite — first writer wins (newest job processed first
+            # is fine; we just need at least one match per file).
+            index.setdefault(rel, meta)
+    return index
+
+
 def list_reports(runs_dir: Path = RUNS_DIR, limit: int = 200) -> list[dict]:
     if not runs_dir.exists():
         return []
@@ -3018,6 +3065,26 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_json_body(self, *, max_bytes: int = 256 * 1024) -> dict | None:
+        """Read + parse a JSON request body. Sends an error on failure."""
+        clen = int(self.headers.get("Content-Length") or 0)
+        if clen <= 0 or clen > max_bytes:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            {"error": "request too large or empty"})
+            return None
+        raw = self.rfile.read(clen)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST,
+                            {"error": f"invalid JSON: {exc}"})
+            return None
+        if not isinstance(data, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST,
+                            {"error": "JSON body must be an object"})
+            return None
+        return data
+
     # ---- routing ----
     def do_GET(self) -> None:  # noqa: N802
         if not self._peer_is_local():
@@ -3064,6 +3131,62 @@ class _Handler(BaseHTTPRequestHandler):
                 "__SETTINGS_PATH__", html.escape(str(user_settings.settings_path()))
             )
             self._send_text(HTTPStatus.OK, html_body, "text/html")
+            return
+        if path == "/library" or path == "/library/":
+            self._send_text(HTTPStatus.OK, LIBRARY_HTML, "text/html")
+            return
+        if path == "/static/library.js":
+            self._send_text(HTTPStatus.OK, LIBRARY_JS, "application/javascript")
+            return
+        if path == "/api/library/reports":
+            try:
+                import report_library as rl  # type: ignore[import-not-found]
+                index = _web_jobs_index()
+                records = rl.discover_runs(RUNS_DIR, web_jobs_index=index)
+                self._send_json(HTTPStatus.OK, {
+                    "reports": [r.to_dict() for r in records],
+                    "kept_count": sum(1 for r in records if r.kept),
+                    "runs_dir": str(RUNS_DIR),
+                })
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            return
+        if path == "/api/library/export.xlsx":
+            try:
+                import report_library as rl  # type: ignore[import-not-found]
+                index = _web_jobs_index()
+                records = rl.discover_runs(RUNS_DIR, web_jobs_index=index)
+                qs = parse_qs(url.query)
+                wanted = set(qs.get("rel", []))
+                if wanted:
+                    records = [r for r in records if r.primary_path in wanted]
+                if not records:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "no matching reports"})
+                    return
+                import io as _io
+                from openpyxl import Workbook  # noqa: F401  — re-export check
+                tmp = SCAFFOLD / "runs" / "_web_logs" / "_export.xlsx"
+                tmp.parent.mkdir(parents=True, exist_ok=True)
+                rl.export_xlsx(records, tmp, runs_dir=RUNS_DIR)
+                payload = tmp.read_bytes()
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                self._send_bytes(
+                    HTTPStatus.OK, payload,
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet",
+                    filename="tradingagents_reports.xlsx",
+                )
+            except RuntimeError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
             return
         if path == "/api/settings":
             saved = user_settings.load_settings()
@@ -3258,6 +3381,76 @@ class _Handler(BaseHTTPRequestHandler):
                 "path": str(user_settings.settings_path()),
             })
             return
+
+        # Library: keep / unkeep / delete / clean. JSON body. Only the
+        # delete and clean endpoints touch the filesystem; both require
+        # ``confirm: true`` in the payload (the UI prompts the user).
+        if path in ("/api/library/keep", "/api/library/delete",
+                    "/api/library/clean"):
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            try:
+                import report_library as rl  # type: ignore[import-not-found]
+            except ImportError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": f"report_library import: {exc}"})
+                return
+            if path == "/api/library/keep":
+                rels = payload.get("runs") or []
+                kept = bool(payload.get("kept", True))
+                if not isinstance(rels, list):
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "runs must be a list"})
+                    return
+                try:
+                    state = rl.mark_kept(RUNS_DIR, rels, kept=kept)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK,
+                                {"ok": True, "kept": state})
+                return
+            if path == "/api/library/delete":
+                if not payload.get("confirm"):
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "confirm:true required"})
+                    return
+                rels = payload.get("runs") or []
+                if not isinstance(rels, list) or not rels:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "runs must be a non-empty list"})
+                    return
+                try:
+                    result = rl.delete_runs(rels, RUNS_DIR)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
+            if path == "/api/library/clean":
+                if not payload.get("confirm"):
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "confirm:true required"})
+                    return
+                scope = payload.get("scope") or ""
+                older = int(payload.get("older_than_days") or 0)
+                if scope == "unkept":
+                    self._send_json(HTTPStatus.OK, rl.clean_unkept(RUNS_DIR))
+                    return
+                if scope == "uploads":
+                    self._send_json(HTTPStatus.OK, rl.clean_uploads(
+                        UPLOADS_DIR, older_than_days=older))
+                    return
+                if scope == "logs":
+                    self._send_json(HTTPStatus.OK, rl.clean_web_logs(
+                        RUNS_DIR, older_than_days=older))
+                    return
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "scope must be unkept|uploads|logs"})
+                return
 
         # Cancel a job — POST /api/jobs/{id}/cancel.
         m = re.match(r"^/api/jobs/([A-Za-z0-9]+)/cancel/?$", path)

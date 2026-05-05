@@ -14,6 +14,7 @@ Subcommands:
   retirement-funds   Deterministic mutual-fund / target-date roster analysis.
   options            Deterministic read-only options-chain analyzer (no LLM, no orders).
   ui                 Launch the local browser UI (loopback only).
+  reports            Report library — list / Excel export / keep / clean.
   test               Run the scaffold unit tests (offline, no LLM, no network).
 
 All subcommands accept ``--dry-run`` (where applicable) and synthesize a
