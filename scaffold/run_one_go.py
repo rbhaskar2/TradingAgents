@@ -56,6 +56,7 @@ def _build_yaml(
     custom_roles: list[str],
     use_alpaca_data: bool,
     debug: bool,
+    trading_decision: dict | None = None,
 ) -> dict:
     """Synthesize a YAML config dict from CLI flags."""
     cfg: dict = {
@@ -82,6 +83,8 @@ def _build_yaml(
         "output_language": "English",
         "custom_agents": {"enabled": custom_roles},
     }
+    if trading_decision:
+        cfg["trading_decision"] = trading_decision
     if backend_url:
         cfg["llm"]["backend_url"] = backend_url
     if use_alpaca_data:
@@ -124,6 +127,27 @@ def _resolve_custom_roles(depth: str) -> list[str]:
     return []
 
 
+def _trading_decision_block_from_args(args: argparse.Namespace) -> dict | None:
+    """Build a YAML ``trading_decision`` block from CLI flags.
+
+    Returns ``None`` if the user explicitly disabled the layer; otherwise
+    returns a dict that the scaffold's run.py merges into its config.
+    """
+    if getattr(args, "no_trade_plan", False):
+        return {"enabled": False}
+    block: dict = {"enabled": True}
+    for flag, key in (
+        ("max_position_pct", "max_position_pct"),
+        ("max_risk_per_trade_pct", "max_risk_per_trade_pct"),
+        ("min_reward_risk", "min_reward_risk"),
+        ("follow_up_days", "follow_up_days"),
+    ):
+        v = getattr(args, flag, None)
+        if v is not None:
+            block[key] = v
+    return block
+
+
 def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--trade-date", default="2026-05-01",
                    help="As-of date (YYYY-MM-DD). Default: 2026-05-01.")
@@ -147,6 +171,17 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
                    help="Validate config + imports, do not call the LLM.")
     p.add_argument("--quiet", action="store_true",
                    help="Disable verbose agent streaming.")
+    # Trading-decision layer knobs (research only; never places orders).
+    p.add_argument("--no-trade-plan", action="store_true",
+                   help="Disable the read-only Trading Decision Layer.")
+    p.add_argument("--max-position-pct", type=float, default=None,
+                   help="Max position size cap in pct of portfolio. Default 3.0.")
+    p.add_argument("--max-risk-per-trade-pct", type=float, default=None,
+                   help="Max risk per trade in pct of portfolio. Default 0.5.")
+    p.add_argument("--min-reward-risk", type=float, default=None,
+                   help="Min reward/risk ratio to qualify as Trade candidate. Default 1.5.")
+    p.add_argument("--follow-up-days", type=int, default=None,
+                   help="Days until follow-up review on the plan. Default 7.")
 
 
 def _run_with_yaml(cfg: dict, dry_run: bool) -> int:
@@ -204,6 +239,7 @@ def cmd_single(args: argparse.Namespace) -> int:
         custom_roles=_resolve_custom_roles(args.depth),
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
+        trading_decision=_trading_decision_block_from_args(args),
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -224,6 +260,7 @@ def cmd_multi(args: argparse.Namespace) -> int:
         custom_roles=_resolve_custom_roles(args.depth),
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
+        trading_decision=_trading_decision_block_from_args(args),
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -240,6 +277,7 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         custom_roles=_resolve_custom_roles(args.depth),
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
+        trading_decision=_trading_decision_block_from_args(args),
     )
     base_yaml = _write_temp_config(cfg)
     try:
@@ -287,6 +325,7 @@ def cmd_retirement(args: argparse.Namespace) -> int:
         custom_roles=_resolve_custom_roles("lite"),
         use_alpaca_data=args.use_alpaca_data,
         debug=not args.quiet,
+        trading_decision=_trading_decision_block_from_args(args),
     )
     return _run_with_yaml(cfg, args.dry_run)
 
@@ -369,6 +408,7 @@ def cmd_test(_: argparse.Namespace) -> int:
         "tests/test_scaffold_alpaca_quote.py",
         "tests/test_alpaca_integration.py",
         "tests/test_portfolio_to_docx.py",
+        "tests/test_trading_decision.py",
     ]
     cmd = [sys.executable, "-m", "pytest", *target, "-x", "--tb=short"]
     return _exec(cmd)

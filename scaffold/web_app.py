@@ -934,6 +934,61 @@ def explain_job(job: "Job") -> dict:
                 ],
             })
 
+    # Trading Decision Layer sidecars: ``*_trade_plan.json`` next to each
+    # per-ticker run output. Surface the compact plan in the "Explain
+    # calculations" panel so a reader sees the actionable summary
+    # without opening the JSON.
+    if job.output_dir.exists():
+        td_jsons = sorted(
+            job.output_dir.rglob("*_trade_plan.json"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        for td_path in td_jsons[:10]:
+            text = _read_text_safe(td_path)
+            if not text:
+                continue
+            try:
+                data = json.loads(text)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            meta["sections"].append({
+                "title": f"Trade plan — {data.get('ticker', '?')}",
+                "kind": "trade_plan",
+                "source_file": str(td_path.relative_to(job.output_dir)),
+                "ticker": data.get("ticker"),
+                "trade_date": data.get("trade_date"),
+                "signal": data.get("signal"),
+                "status": data.get("status"),
+                "confidence": data.get("confidence"),
+                "current_price": data.get("current_price"),
+                "entry_zone": data.get("entry_zone"),
+                "stop_level": data.get("stop_level"),
+                "target_zone": data.get("target_zone"),
+                "reward_risk_ratio": data.get("reward_risk_ratio"),
+                "max_position_pct": data.get("max_position_pct"),
+                "max_risk_per_trade_pct": data.get("max_risk_per_trade_pct"),
+                "follow_up_date": data.get("follow_up_date"),
+                "agent_agreement": data.get("agent_agreement"),
+                "data_freshness": data.get("data_freshness"),
+                "rationale": data.get("rationale") or [],
+                "catalyst_summary": data.get("catalyst_summary") or [],
+                "risk_flags": data.get("risk_flags") or [],
+                "risk_manager_notes": data.get("risk_manager_notes") or [],
+                "backtest": data.get("backtest") or {},
+                "no_orders_placed": True,
+                "caveats": [
+                    "Read-only research output — no orders placed, no broker "
+                    "contacted.",
+                    "Position size and per-trade risk are conservative caps "
+                    "scaled by confidence — never exceed the maxima here, "
+                    "and always re-validate before acting.",
+                    "Backtest support is a placeholder (status='not_run'); "
+                    "no historical performance is fabricated.",
+                ],
+            })
+
     if len(meta["sections"]) <= 1:
         meta["fallback"] = True
         meta["notes"].append(
@@ -1706,6 +1761,42 @@ function explainHTML(meta) {
       return `<section><h4>${escapeHTML(s.title)}</h4>
         <div>Source: <code>${escapeHTML(s.source_file || '')}</code></div>
         <div class="kv">${rows || '<div class="k">params</div><div class="v">(none extracted)</div>'}</div>
+        ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
+      </section>`;
+    }
+    if (s.kind === 'trade_plan') {
+      const ez = s.entry_zone ? (s.entry_zone[0] + ' – ' + s.entry_zone[1]) : 'n/a';
+      const tz = s.target_zone ? (s.target_zone[0] + ' – ' + s.target_zone[1]) : 'n/a';
+      const fresh = s.data_freshness || {};
+      const agree = s.agent_agreement || {};
+      const bt = s.backtest || {};
+      const rationale = (s.rationale || []).map(r => '<li>' + escapeHTML(r) + '</li>').join('');
+      const notes = (s.risk_manager_notes || []).map(n => '<li>' + escapeHTML(n) + '</li>').join('');
+      const cats = (s.catalyst_summary || []).map(c => '<code>' + escapeHTML(c) + '</code>').join(' ');
+      const risks = (s.risk_flags || []).map(r => '<code>' + escapeHTML(r) + '</code>').join(' ');
+      return `<section><h4>${escapeHTML(s.title)}</h4>
+        <div class="caveat"><b>Read-only research output — no orders placed, no broker contacted.</b></div>
+        <div>Source: <code>${escapeHTML(s.source_file || '')}</code></div>
+        <div class="kv">
+          <div class="k">Signal</div><div class="v">${escapeHTML(String(s.signal || '—'))}</div>
+          <div class="k">Status</div><div class="v">${escapeHTML(String(s.status || '—'))}</div>
+          <div class="k">Confidence</div><div class="v">${escapeHTML(String(s.confidence ?? '—'))} / 100</div>
+          <div class="k">Current price</div><div class="v">${escapeHTML(String(s.current_price ?? 'n/a'))}</div>
+          <div class="k">Entry zone</div><div class="v">${escapeHTML(ez)}</div>
+          <div class="k">Stop level</div><div class="v">${escapeHTML(String(s.stop_level ?? 'n/a'))}</div>
+          <div class="k">Target zone</div><div class="v">${escapeHTML(tz)}</div>
+          <div class="k">Reward / risk</div><div class="v">${escapeHTML(String(s.reward_risk_ratio ?? 'n/a'))}</div>
+          <div class="k">Max position</div><div class="v">${escapeHTML(String(s.max_position_pct ?? '—'))}%</div>
+          <div class="k">Max risk / trade</div><div class="v">${escapeHTML(String(s.max_risk_per_trade_pct ?? '—'))}%</div>
+          <div class="k">Follow-up</div><div class="v">${escapeHTML(String(s.follow_up_date || '—'))}</div>
+          <div class="k">Data freshness</div><div class="v">${escapeHTML(String(fresh.status || '—'))} (age=${escapeHTML(String(fresh.age_days ?? '?'))}d)</div>
+          <div class="k">Agent agreement</div><div class="v">${escapeHTML(String(agree.label || '—'))}</div>
+          <div class="k">Backtest</div><div class="v">${escapeHTML(String(bt.status || '—'))}</div>
+        </div>
+        ${cats ? '<div><b>Catalysts:</b> ' + cats + '</div>' : ''}
+        ${risks ? '<div><b>Risk flags:</b> ' + risks + '</div>' : ''}
+        ${rationale ? '<details open><summary>Rationale</summary><ul>' + rationale + '</ul></details>' : ''}
+        ${notes ? '<details><summary>Risk manager notes</summary><ul>' + notes + '</ul></details>' : ''}
         ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
       </section>`;
     }
