@@ -25,7 +25,9 @@
 
 run:
   tickers: ["NVDA"]
-  trade_date: "2026-05-01"
+  # Leave null to track today's local date; set a specific YYYY-MM-DD
+  # only for a back-dated reproducible run.
+  trade_date: null
   selected_analysts: ["market", "social", "news", "fundamentals"]
   debug: true
   output_dir: "scaffold/runs"

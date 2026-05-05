@@ -32,10 +32,17 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+
+# Centralized default-model resolution (env-overridable). See
+# scaffold/_defaults.py.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _defaults import default_ollama_model  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +132,7 @@ class GuardConfig:
 
     mode: str = DEFAULT_MODE
     ollama_url: str = "http://127.0.0.1:11434/v1"
-    ollama_model: str = "qwen2.5:14b"
+    ollama_model: str = field(default_factory=default_ollama_model)
     request_timeout: float = 30.0
     # Hard cap on translator input length per call — protects the local
     # model from a runaway prompt. Anything larger gets truncated with a

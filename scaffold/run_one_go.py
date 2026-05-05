@@ -37,6 +37,12 @@ from pathlib import Path
 
 import yaml
 
+# Local helpers shared with scaffold/run.py, scaffold/web_app.py,
+# scaffold/preflight.py and scaffold/language_guard.py so the default
+# Ollama model and retirement preset have one source of truth.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _defaults import default_ollama_model, default_retirement_preset  # noqa: E402
+
 
 def today_iso() -> str:
     """Today's local date as YYYY-MM-DD.
@@ -51,8 +57,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCAFFOLD = Path(__file__).resolve().parent
 
 # Curated retirement-fund-style tickers. Broad-market US/intl ETFs +
-# bond ETF. Override with --tickers on the `retirement` subcommand.
-RETIREMENT_PRESET = ["VTI", "VXUS", "BND", "VOO", "QQQ", "SCHD", "VNQ"]
+# bond ETF. Override at runtime with --tickers on the `retirement`
+# subcommand, or globally with $TRADINGAGENTS_RETIREMENT_PRESET (e.g.
+# a Fidelity-flavoured list: "FXAIX FSPSX FXNAX FZROX FSKAX").
+# RETIREMENT_PRESET is kept as a constant for backward-compat callers
+# that imported it; new code should prefer default_retirement_preset().
+RETIREMENT_PRESET = default_retirement_preset()
 
 
 def _build_yaml(
@@ -167,10 +177,15 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
                    help="As-of date (YYYY-MM-DD). Default: today's local date.")
     p.add_argument("--provider", default="ollama",
                    help="LLM provider (ollama / openai / anthropic / ...). Default: ollama.")
-    p.add_argument("--deep-model", default="qwen2.5:14b",
-                   help="Deep-think model name. Default: qwen2.5:14b (Ollama).")
-    p.add_argument("--quick-model", default="qwen2.5:14b",
-                   help="Quick-think model name. Default: qwen2.5:14b (Ollama).")
+    _default_model = default_ollama_model()
+    p.add_argument("--deep-model", default=_default_model,
+                   help="Deep-think model name. Default: "
+                        f"{_default_model} (override with "
+                        "$TRADINGAGENTS_DEFAULT_MODEL).")
+    p.add_argument("--quick-model", default=_default_model,
+                   help="Quick-think model name. Default: "
+                        f"{_default_model} (override with "
+                        "$TRADINGAGENTS_DEFAULT_MODEL).")
     p.add_argument("--backend-url", default="http://127.0.0.1:11434/v1",
                    help="Override LLM backend URL. Default: local Ollama.")
     p.add_argument("--output-dir", default=str(SCAFFOLD / "runs"),
@@ -229,9 +244,11 @@ def cmd_setup(_: argparse.Namespace) -> int:
     print("     brew install python uv\n")
     print("2. From the repo root, install dependencies:")
     print("     uv sync       # or: pip install -e .\n")
+    _model = default_ollama_model()
     print("3. Install Ollama for the default local LLM (no API key needed):")
-    print("     brew install ollama && ollama pull qwen2.5:14b")
-    print("     ollama serve   # in a separate terminal\n")
+    print(f"     brew install ollama && ollama pull {_model}")
+    print("     ollama serve   # in a separate terminal")
+    print("     # (Override the default with TRADINGAGENTS_DEFAULT_MODEL=<name>)\n")
     print("4. (Optional) Create .env in the repo root with your keys:")
     print("     OPENAI_API_KEY=sk-...           # only if --provider openai")
     print("     ALPACA_API_KEY=PK...            # only if --use-alpaca-data")
@@ -339,7 +356,7 @@ def cmd_retirement(args: argparse.Namespace) -> int:
     tickers = (
         [t.strip().upper() for t in args.tickers if t.strip()]
         if args.tickers
-        else list(RETIREMENT_PRESET)
+        else default_retirement_preset()
     )
     print(f"[one-go] retirement-fund batch: {tickers}")
     cfg = _build_yaml(
@@ -480,8 +497,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ret = sub.add_parser("retirement",
                            help="Run a curated retirement-fund ticker list.")
-    p_ret.add_argument("--tickers", nargs="*", default=None,
-                       help=f"Override the preset (default: {RETIREMENT_PRESET}).")
+    p_ret.add_argument(
+        "--tickers", nargs="*", default=None,
+        help="Override the preset. Default is the curated ETF basket "
+             f"({default_retirement_preset()}); override globally with "
+             "$TRADINGAGENTS_RETIREMENT_PRESET (whitespace- or "
+             'comma-separated tickers, e.g. "FXAIX FSPSX FXNAX").',
+    )
     _add_common_run_flags(p_ret)
 
     p_rf = sub.add_parser(

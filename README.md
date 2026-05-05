@@ -122,6 +122,48 @@ Provider/model overrides (any subcommand): `--provider openai
 loaded from `.env` at the repo root. **No automatic order placement;
 Alpaca is read-only. Educational use only — not financial advice.**
 
+#### Default Ollama model
+
+The default Ollama model is `qwen2.5:14b`, but every entry point — CLI,
+web UI, language guard, preflight, Makefile — reads
+`$TRADINGAGENTS_DEFAULT_MODEL` first. Set it once and every default
+flips:
+
+```bash
+# zsh / bash
+export TRADINGAGENTS_DEFAULT_MODEL=qwen2.5:32b
+
+# from now on the CLI, web UI, and `make ...` all use qwen2.5:32b
+# unless you pass --deep-model / --quick-model / MODEL=... to override.
+ollama pull "$TRADINGAGENTS_DEFAULT_MODEL"
+python scaffold/run_one_go.py single NVDA
+```
+
+Per-invocation overrides still work (`--deep-model`, `--quick-model`,
+`make ... MODEL=<name>`). The fallback when neither the env var nor a
+flag is set is `qwen2.5:14b`.
+
+#### Retirement preset
+
+`make retirement` / `python scaffold/run_one_go.py retirement` runs a
+curated ETF basket (`VTI VXUS BND VOO QQQ SCHD VNQ`). Override
+per-invocation with `--tickers ...`, or globally with
+`$TRADINGAGENTS_RETIREMENT_PRESET` (whitespace- or comma-separated):
+
+```bash
+# Fidelity-flavoured retirement preset (illustrative — substitute the
+# actual ticker set your plan offers).
+export TRADINGAGENTS_RETIREMENT_PRESET="FXAIX FSPSX FXNAX FZROX FSKAX"
+python scaffold/run_one_go.py retirement
+```
+
+If you have a 401(k)-style `retirement_plan_funds.csv` rather than a
+ticker list, prefer the dedicated **Retirement Fund Analyzer** —
+`python scaffold/run_one_go.py retirement-funds --csv <path>` — which
+runs deterministically with no LLM and no network. The web UI also
+auto-detects retirement-plan rosters uploaded under "portfolio" mode
+and routes them to the analyzer.
+
 #### Trade-date default
 
 The "as-of" date is now resolved at run time from your machine's local

@@ -4,15 +4,23 @@
 # CLI stays the source of truth. Override flags via TICKER, TICKERS,
 # CSV, DEPTH, PROVIDER, MODEL, TRADE_DATE.
 #
-# Examples:
+# Examples (illustrative — substitute your own tickers / paths):
 #   make setup
 #   make test
-#   make quote TICKERS="UNH NVDA AAPL"
-#   make single TICKER=NVDA
-#   make multi TICKERS="AAPL MSFT GOOGL" DEPTH=deep
-#   make portfolio CSV=~/Downloads/positions.csv
+#   make quote TICKERS="$$YOUR_QUOTE_TICKERS"
+#   make single TICKER=$$YOUR_TICKER
+#   make multi  TICKERS="$$YOUR_TICKERS" DEPTH=deep
+#   make portfolio CSV=$$YOUR_POSITIONS_CSV
 #   make retirement
-#   make single-dry TICKER=NVDA
+#   make single-dry TICKER=$$YOUR_TICKER
+#
+# Concrete examples without env vars:
+#   make single TICKER=NVDA
+#   make multi  TICKERS="AAPL MSFT GOOGL" DEPTH=deep
+#   make portfolio CSV=~/Downloads/positions.csv
+#
+# TRADE_DATE defaults to today's local date (see below) — override with
+# TRADE_DATE=YYYY-MM-DD only when you need a back-dated reproducible run.
 
 PY ?= python
 ONEGO := $(PY) scaffold/run_one_go.py
@@ -25,7 +33,10 @@ CSV        ?=
 TRADE_DATE ?= $(shell date +%Y-%m-%d)
 DEPTH      ?= lite
 PROVIDER   ?= ollama
-MODEL      ?= qwen2.5:14b
+# Default Ollama model. Override per-invocation with `make ... MODEL=<name>`,
+# or project-wide with `export TRADINGAGENTS_DEFAULT_MODEL=<name>` (the
+# CLI / web UI / language guard all read the same env var).
+MODEL      ?= $(or $(TRADINGAGENTS_DEFAULT_MODEL),qwen2.5:14b)
 
 COMMON_FLAGS := \
 	--trade-date $(TRADE_DATE) \

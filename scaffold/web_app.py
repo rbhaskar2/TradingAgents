@@ -70,6 +70,13 @@ UPLOADS_DIR = SCAFFOLD / "uploads"
 ONEGO_PY = SCAFFOLD / "run_one_go.py"
 PREFLIGHT_PY = SCAFFOLD / "preflight.py"
 
+# Centralized default-model resolution (env-overridable). Importing the
+# private helper keeps the form pre-fill, the form-fallback validator,
+# and the CLI in lockstep so changing $TRADINGAGENTS_DEFAULT_MODEL flips
+# all three at once.
+sys.path.insert(0, str(SCAFFOLD))
+from _defaults import default_ollama_model  # noqa: E402
+
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — positions CSVs are small.
 LOG_TAIL_LINES = 400
@@ -1230,11 +1237,11 @@ INDEX_HTML = """<!doctype html>
         </select>
       </label>
       <label>Deep model <span class=\"hint\" id=\"deep-model-hint\"></span>
-        <input type=\"text\" name=\"deep_model\" id=\"deep_model\" value=\"qwen2.5:14b\"
+        <input type=\"text\" name=\"deep_model\" id=\"deep_model\" value=\"__DEFAULT_MODEL__\"
                list=\"ollama-models\" autocomplete=\"off\">
       </label>
       <label>Quick model <span class=\"hint\" id=\"quick-model-hint\"></span>
-        <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"qwen2.5:14b\"
+        <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"__DEFAULT_MODEL__\"
                list=\"ollama-models\" autocomplete=\"off\">
       </label>
     </div>
@@ -2267,10 +2274,16 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/" or path == "/index.html":
             # Re-resolve on every render so the form pre-fill follows
             # the wall clock — long-running UI sessions still get
-            # today's date the next time the page loads.
+            # today's date the next time the page loads. The model
+            # default is also re-resolved so changes to
+            # $TRADINGAGENTS_DEFAULT_MODEL take effect on the next GET.
             current = self.default_trade_date or today_iso()
-            html_body = INDEX_HTML.replace("__DEFAULT_DATE__",
-                                           html.escape(current))
+            current_model = default_ollama_model()
+            html_body = (
+                INDEX_HTML
+                .replace("__DEFAULT_DATE__", html.escape(current))
+                .replace("__DEFAULT_MODEL__", html.escape(current_model))
+            )
             self._send_text(HTTPStatus.OK, html_body, "text/html")
             return
         if path == "/static/style.css":
@@ -2464,9 +2477,10 @@ def build_job_from_form(form: dict) -> Job:
     provider = validate_choice(_get(form, "provider", default="ollama"),
                                _ALLOWED_PROVIDERS, "provider")
     trade_date = validate_trade_date(_get(form, "trade_date", default=today_iso()))
-    deep_model = validate_model(_get(form, "deep_model", default="qwen2.5:14b"),
+    _model_default = default_ollama_model()
+    deep_model = validate_model(_get(form, "deep_model", default=_model_default),
                                 "deep-model")
-    quick_model = validate_model(_get(form, "quick_model", default="qwen2.5:14b"),
+    quick_model = validate_model(_get(form, "quick_model", default=_model_default),
                                  "quick-model")
     dry_run = _truthy(_get(form, "dry_run", default=""))
     raw_tickers = _get(form, "tickers", default="")
@@ -2488,6 +2502,14 @@ def build_job_from_form(form: dict) -> Job:
         original_name, payload = csv_field
         if len(payload) > MAX_UPLOAD_BYTES:
             raise ValueError("uploaded CSV exceeds 5 MB limit")
+        # Auto-redirect a retirement-plan roster CSV uploaded under
+        # `portfolio` mode to the deterministic Retirement Fund
+        # Analyzer. The user uploaded a 401(k)/403(b) roster; running
+        # it through the stock TradingAgents graph would produce
+        # nonsense. The UI also offers a one-click switch button, but
+        # this is the safety net for users who skip the preview step.
+        if mode == "portfolio" and _is_retirement_roster(payload):
+            mode = "retirement-funds"
         UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         safe_name = safe_upload_filename(original_name)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

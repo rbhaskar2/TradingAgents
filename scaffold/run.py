@@ -181,8 +181,11 @@ def _build_config(yaml_cfg: dict[str, Any]) -> tuple[dict[str, Any], RunSpec]:
     if "ollama_url" not in lang_block and cfg.get("backend_url"):
         lang_block["ollama_url"] = cfg["backend_url"]
     if "ollama_model" not in lang_block:
+        from _defaults import default_ollama_model  # noqa: WPS433
         lang_block["ollama_model"] = (
-            cfg.get("quick_think_llm") or cfg.get("deep_think_llm") or "qwen2.5:14b"
+            cfg.get("quick_think_llm")
+            or cfg.get("deep_think_llm")
+            or default_ollama_model()
         )
     lang_guard_cfg = GuardConfig.from_env_and_yaml(lang_block)
 

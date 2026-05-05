@@ -101,7 +101,10 @@ If you set `data_vendors.*` to `alpha_vantage`, also set
 # Sanity-check config and imports without calling any LLM.
 python scaffold/run.py --dry-run
 
-# Real run with the default config (NVDA @ 2024-05-10, OpenAI mini models).
+# Real run with the default config (NVDA @ today's local date, OpenAI mini
+# models). The example YAML now leaves `trade_date: null` so the run
+# always tracks the current date — set an explicit YYYY-MM-DD only for
+# back-dated reproducible runs.
 python scaffold/run.py
 
 # Custom config.
@@ -472,8 +475,9 @@ No new Python dependencies — it runs on the standard library
 - **Model picker**: deep / quick model fields auto-suggest the models
   installed on your local Ollama daemon (queried via the JSON endpoint
   `GET /api/ollama/models`). If Ollama is unreachable, the fields fall
-  back to plain text input — type any model name. Defaults are
-  `qwen2.5:14b`. Names are validated against a strict
+  back to plain text input — type any model name. Default is read from
+  `$TRADINGAGENTS_DEFAULT_MODEL` (falls back to `qwen2.5:14b`). Names
+  are validated against a strict
   `[A-Za-z0-9_.:/-]{1,96}` pattern before being passed as
   `--deep-model` / `--quick-model` to `run_one_go.py`.
 - Submits jobs in a background thread via `subprocess`. The agent code
@@ -530,7 +534,9 @@ Then open <http://127.0.0.1:8765> in any browser. Stop with Ctrl-C.
 ```bash
 # Install Python + Ollama once.
 brew install python uv ollama
-ollama pull qwen2.5:14b
+# The default model name is configurable. Either edit
+# $TRADINGAGENTS_DEFAULT_MODEL in your shell rc or pull qwen2.5:14b:
+ollama pull "${TRADINGAGENTS_DEFAULT_MODEL:-qwen2.5:14b}"
 ollama serve &                           # leave running in a separate terminal
 
 # From the repo root:
@@ -545,7 +551,7 @@ make ui                                  # opens local UI at :8765
 |---------|-------------------|
 | `refusing to bind 0.0.0.0` | The UI is loopback-only by design. Use `--host 127.0.0.1` (the default). If you really need remote access, tunnel via `ssh -L`. |
 | `Address already in use` | Another process owns port `8765`. Pass `--port 9000` (or `UI_PORT=9000 make ui`). |
-| Jobs stuck in `running` forever | `run_one_go.py` is waiting on the LLM. Make sure Ollama is running (`ollama serve`) and the model is pulled (`ollama pull qwen2.5:14b`). |
+| Jobs stuck in `running` forever | `run_one_go.py` is waiting on the LLM. Make sure Ollama is running (`ollama serve`) and the model is pulled (`ollama pull "$TRADINGAGENTS_DEFAULT_MODEL"`, defaulting to `qwen2.5:14b`). |
 | `portfolio mode requires a CSV upload` | Switch the *Mode* dropdown to *portfolio* and select an actual `.csv`. |
 | Reports panel empty | Nothing has been written under `scaffold/runs/` yet. Click *Refresh* after a job succeeds, or run a `--dry-run` first. |
 | Browser shows `loopback only` | A non-loopback peer hit the server. Check the URL — must be `http://127.0.0.1:<port>`. |

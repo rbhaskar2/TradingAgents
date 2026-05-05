@@ -35,6 +35,9 @@ from urllib import request as urllib_request
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCAFFOLD = Path(__file__).resolve().parent
 
+sys.path.insert(0, str(SCAFFOLD))
+from _defaults import default_ollama_model  # noqa: E402
+
 OK = "ok"
 WARN = "warn"
 FAIL = "fail"
@@ -222,9 +225,11 @@ def check_packages(
 def check_ollama(
     host: str = "127.0.0.1",
     port: int = 11434,
-    model: str = "qwen2.5:14b",
+    model: str | None = None,
     fetcher: Callable[[str], tuple[int, bytes]] | None = None,
 ) -> CheckResult:
+    if model is None:
+        model = default_ollama_model()
     fetch = fetcher or _http_get_short
     url = f"http://{host}:{port}/api/tags"
     try:

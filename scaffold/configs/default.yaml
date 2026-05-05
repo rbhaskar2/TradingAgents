@@ -8,8 +8,11 @@ run:
   # Symbols to analyze. The scaffold runs the agent graph once per symbol.
   tickers: ["NVDA"]
   # Trade/analysis date in YYYY-MM-DD. The framework treats this as the
-  # "as-of" date; data is pulled up to (but not beyond) this date.
-  trade_date: "2024-05-10"
+  # "as-of" date; data is pulled up to (but not beyond) this date. Leave
+  # null (or omit) to default to today's local date — that way the
+  # checked-in example never goes stale. Set an explicit date only for
+  # back-dated reproducible runs (e.g. trade_date: "2026-04-15").
+  trade_date: null
   # Which built-in analyst roles to enable. Subset of:
   #   market, social, news, fundamentals
   # `social` is the upstream social-media / sentiment analyst.
