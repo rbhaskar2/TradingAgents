@@ -49,7 +49,7 @@ UI_PORT ?= 8765
 UI_HOST ?= 127.0.0.1
 
 .PHONY: help setup test quote single multi portfolio retirement \
-	retirement-funds \
+	retirement-funds options \
 	single-dry multi-dry portfolio-dry retirement-dry \
 	preflight preflight-net preflight-smoke ui \
 	status clean-runs clean-uploads clean-all secret-scan
@@ -67,6 +67,7 @@ help:
 	@echo "  portfolio      Positions CSV → Word   (CSV=...)"
 	@echo "  retirement     Run retirement preset"
 	@echo "  retirement-funds  Deterministic mutual-fund/target-date analyzer (CSV=...)"
+	@echo "  options        Deterministic options-chain analyzer (TICKER=..., EXPIRATION=..., STRATEGY=...)"
 	@echo "  ui             Launch local browser UI (loopback only)"
 	@echo "  *-dry          Same as above but pass --dry-run"
 	@echo "  status         Repo + runs/uploads disk usage and counts"
@@ -126,6 +127,19 @@ portfolio-dry:
 
 retirement-dry:
 	$(ONEGO) retirement $(COMMON_FLAGS) --dry-run
+
+# Deterministic options-chain analyzer (no LLM, no network beyond the
+# read-only options provider). Pass TICKER=NVDA; optional
+# EXPIRATION=2026-06-19 (or 'nearest', the default) and STRATEGY=
+# "covered_call,cash_secured_put" to limit the strategies. OUTPUT_DIR
+# overrides where the Markdown / JSON reports are written.
+EXPIRATION ?= nearest
+STRATEGY   ?=
+options:
+	@if [ -z "$(TICKER)" ]; then echo "TICKER=<symbol> is required"; exit 2; fi
+	$(ONEGO) options $(TICKER) --expiration $(EXPIRATION) \
+		$(if $(STRATEGY),--strategy $(STRATEGY),) \
+		$(if $(OUTPUT_DIR),--output-dir $(OUTPUT_DIR),)
 
 ui:
 	$(ONEGO) ui --host $(UI_HOST) --port $(UI_PORT) --default-trade-date $(TRADE_DATE)

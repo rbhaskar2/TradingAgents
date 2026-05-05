@@ -12,6 +12,7 @@ Subcommands:
   portfolio          Read a Fidelity-like positions CSV and emit a Word doc.
   retirement         Run a curated retirement-fund ticker list as a multi run.
   retirement-funds   Deterministic mutual-fund / target-date roster analysis.
+  options            Deterministic read-only options-chain analyzer (no LLM, no orders).
   ui                 Launch the local browser UI (loopback only).
   test               Run the scaffold unit tests (offline, no LLM, no network).
 
@@ -426,6 +427,39 @@ def cmd_retirement_funds(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_options(args: argparse.Namespace) -> int:
+    """Deterministic read-only options-chain analyzer.
+
+    Wraps ``scaffold/options_analyzer.run_cli`` directly — no LLM, no
+    config YAML, no order placement. Output is Markdown + JSON under
+    ``--output-dir``.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import options_analyzer  # type: ignore[import-not-found]
+
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    print(f"[one-go] options analyzer on {args.ticker} (expiration="
+          f"{args.expiration})")
+    try:
+        strategies = options_analyzer.validate_strategies(args.strategy)
+        result = options_analyzer.run_cli(
+            args.ticker, out_dir,
+            expiration=args.expiration,
+            strategies=strategies,
+            top_n=args.top_n,
+            title=args.title,
+        )
+    except ValueError as exc:
+        print(f"[one-go] {exc}", file=sys.stderr)
+        return 2
+    print(f"[one-go] markdown: {result['md_path']}")
+    print(f"[one-go] json:     {result['json_path']}")
+    print(f"[one-go] summary:  {result['summary']}")
+    for w in result.get("warnings", []):
+        print(f"[one-go] warn:     {w}")
+    return 0
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     # Delegate to scaffold/preflight.py via its argv-style main() so
     # behaviour, exit codes, and JSON shape match the standalone CLI.
@@ -530,6 +564,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rf.add_argument("--title", default=None,
                       help="Override the Markdown report title.")
 
+    p_opt = sub.add_parser(
+        "options",
+        help="Deterministic read-only options-chain analyzer (no LLM, no orders).",
+    )
+    p_opt.add_argument("ticker", help="Ticker symbol, e.g. NVDA.")
+    p_opt.add_argument(
+        "--expiration", default="nearest",
+        help="'nearest' (default) or YYYY-MM-DD.",
+    )
+    p_opt.add_argument(
+        "--strategy", default=None,
+        help="Comma-separated subset of: chain_summary, expected_move, "
+             "covered_call, cash_secured_put, unusual_activity. "
+             "Default: all.",
+    )
+    p_opt.add_argument("--output-dir", default=str(SCAFFOLD / "runs"),
+                       help="Where to write Markdown / JSON outputs.")
+    p_opt.add_argument("--top-n", type=int, default=5,
+                       help="Max candidates per strategy. Default: 5.")
+    p_opt.add_argument("--title", default=None,
+                       help="Override the Markdown report title.")
+
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
     p_ui = sub.add_parser(
@@ -582,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
         "portfolio": cmd_portfolio,
         "retirement": cmd_retirement,
         "retirement-funds": cmd_retirement_funds,
+        "options": cmd_options,
         "test": cmd_test,
         "preflight": cmd_preflight,
         "ui": cmd_ui,

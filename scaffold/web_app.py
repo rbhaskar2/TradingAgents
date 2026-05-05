@@ -351,7 +351,16 @@ _ALLOWED_PROVIDERS = {
 _ALLOWED_DEPTHS = {"off", "lite", "deep"}
 _ALLOWED_MODES = {
     "single", "multi", "portfolio", "retirement", "retirement-funds",
+    "options",
 }
+# Strategies surfaced through the UI for the deterministic options
+# analyzer. Kept in sync with scaffold.options_analyzer.ALLOWED_STRATEGIES.
+_ALLOWED_OPTIONS_STRATEGIES = {
+    "chain_summary", "expected_move", "covered_call",
+    "cash_secured_put", "unusual_activity",
+}
+# 'nearest' or YYYY-MM-DD only; same regex used by the analyzer module.
+_OPTIONS_EXPIRATION_RE = re.compile(r"^(?:nearest|\d{4}-\d{2}-\d{2})$")
 # Language defaults for the UI. We only expose a small set; users who
 # need anything else can still drive the CLI directly.
 _ALLOWED_LANGUAGES = {"English", "中文", "Español", "日本語", "Français"}
@@ -452,6 +461,29 @@ def build_command(form: dict, *, csv_path: Path | None, output_dir: Path) -> lis
             "--csv", str(resolved),
             "--output-dir", str(output_dir),
         ]
+    elif mode == "options":
+        # Deterministic options analyzer — single ticker, no LLM, no
+        # orders. Provider/depth/model flags are ignored on the CLI side.
+        if len(tickers) != 1:
+            raise ValueError("options mode requires exactly one ticker")
+        expiration = str(form.get("expiration") or "nearest").strip()
+        if not _OPTIONS_EXPIRATION_RE.match(expiration):
+            raise ValueError(f"invalid expiration: {expiration!r}")
+        strategies_raw = form.get("strategies") or ""
+        if isinstance(strategies_raw, list):
+            strategy_list = [str(s).strip() for s in strategies_raw if str(s).strip()]
+        else:
+            strategy_list = [
+                s.strip() for s in str(strategies_raw).split(",") if s.strip()
+            ]
+        for s in strategy_list:
+            if s not in _ALLOWED_OPTIONS_STRATEGIES:
+                raise ValueError(f"invalid options strategy: {s!r}")
+        cmd += ["options", tickers[0],
+                "--expiration", expiration,
+                "--output-dir", str(output_dir)]
+        if strategy_list:
+            cmd += ["--strategy", ",".join(strategy_list)]
     else:  # pragma: no cover — validate_choice already raised
         raise ValueError(f"unsupported mode: {mode}")
 
@@ -1197,6 +1229,7 @@ INDEX_HTML = """<!doctype html>
           <option value=\"portfolio\">portfolio — CSV upload</option>
           <option value=\"retirement\">retirement — preset ETF basket</option>
           <option value=\"retirement-funds\">retirement-funds — mutual-fund roster CSV (no LLM)</option>
+          <option value=\"options\">options — read-only options-chain analyzer (no LLM, no orders)</option>
         </select>
       </label>
       <label>Depth
@@ -1252,6 +1285,22 @@ INDEX_HTML = """<!doctype html>
     <label class=\"full\">Tickers <span class=\"hint\">(space, comma, or newline separated)</span>
       <textarea name=\"tickers\" id=\"tickers\" rows=\"2\" placeholder=\"NVDA AAPL MSFT\"></textarea>
     </label>
+
+    <div class=\"full\" id=\"options-row\" hidden>
+      <label class=\"full\">Expiration <span class=\"hint\">(<code>nearest</code> or YYYY-MM-DD)</span>
+        <input type=\"text\" name=\"expiration\" id=\"expiration\" value=\"nearest\"
+               pattern=\"^(?:nearest|\\d{4}-\\d{2}-\\d{2})$\" autocomplete=\"off\">
+      </label>
+      <fieldset class=\"options-strats\">
+        <legend>Strategies <span class=\"hint\">(leave all checked for the full report)</span></legend>
+        <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"chain_summary\" checked> chain summary</label>
+        <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"expected_move\" checked> expected move</label>
+        <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"covered_call\" checked> covered call</label>
+        <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"cash_secured_put\" checked> cash-secured put</label>
+        <label class=\"check\"><input type=\"checkbox\" name=\"strategies\" value=\"unusual_activity\" checked> unusual activity</label>
+      </fieldset>
+      <p class=\"hint\">Single ticker only. Provider, depth, and language settings are ignored — the analyzer is fully deterministic.</p>
+    </div>
 
     <label class=\"full\" id=\"csv-row\">CSV upload <span class=\"hint\">(portfolio or retirement-funds mode — max 5 MB)</span>
       <input type=\"file\" name=\"csv\" id=\"csv\" accept=\".csv\">
@@ -1354,6 +1403,22 @@ header h1 .sub { color: var(--muted); font-weight: 400; font-size: 14px; margin-
   font-size: 12px;
   color: var(--muted);
 }
+.options-strats {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.options-strats legend {
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#options-row { display: block; }
+#options-row[hidden] { display: none; }
 .navlinks {
   margin: 4px 0 0;
   font-size: 13px;
@@ -1571,6 +1636,8 @@ function setMode(mode) {
   const csvRow = $('#csv-row');
   const csvNeeded = (mode === 'portfolio' || mode === 'retirement-funds');
   csvRow.style.display = csvNeeded ? '' : 'none';
+  const optRow = $('#options-row');
+  if (optRow) optRow.hidden = (mode !== 'options');
 }
 $('#mode').addEventListener('change', (e) => setMode(e.target.value));
 setMode($('#mode').value);
@@ -1696,6 +1763,15 @@ $('#runForm').addEventListener('submit', async (ev) => {
     errBox.textContent = mode + ' mode requires a CSV upload — select a file before submitting';
     errBox.hidden = false;
     return;
+  }
+  if (mode === 'options') {
+    const tickerInput = ($('#tickers').value || '').trim();
+    const tickers = tickerInput ? tickerInput.split(/[\\s,;]+/).filter(Boolean) : [];
+    if (tickers.length !== 1) {
+      errBox.textContent = 'options mode requires exactly one ticker';
+      errBox.hidden = false;
+      return;
+    }
   }
   const form = new FormData(ev.target);
   try {
@@ -2837,6 +2913,21 @@ def build_job_from_form(form: dict) -> Job:
         csv_path = UPLOADS_DIR / f"{stamp}_{safe_name}"
         csv_path.write_bytes(payload)
 
+    # Pass through options-mode extras (ignored by other modes).
+    raw_strategies = form.get("strategies")
+    if isinstance(raw_strategies, list):
+        strategies_list = [str(s) for s in raw_strategies if s]
+    else:
+        # Multipart parsers usually flatten repeated keys; honor a
+        # `strategies[]` form field too just in case.
+        repeated = form.get("strategies[]")
+        if isinstance(repeated, list):
+            strategies_list = [str(s) for s in repeated if s]
+        else:
+            strategies_list = [
+                s.strip() for s in str(raw_strategies or "").split(",")
+                if s.strip()
+            ]
     cmd = build_command(
         {
             "mode": mode,
@@ -2849,6 +2940,8 @@ def build_job_from_form(form: dict) -> Job:
             "tickers": tickers,
             "language": language,
             "language_guard": language_guard,
+            "expiration": _get(form, "expiration", default="nearest"),
+            "strategies": strategies_list,
         },
         csv_path=csv_path,
         output_dir=RUNS_DIR,

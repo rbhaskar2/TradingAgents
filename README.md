@@ -105,6 +105,17 @@ python scaffold/run_one_go.py retirement
 #    Markdown + JSON (+ optional .docx via pandoc).
 python scaffold/run_one_go.py retirement-funds --csv ~/Downloads/retirement_plan_funds.csv
 # or: make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv
+
+# 10. Options Analyzer — deterministic, read-only options-chain snapshot.
+#     NO LLM, NO orders. Pulls expirations + chain from yfinance (with a
+#     pluggable provider abstraction for future Alpaca/Polygon backends),
+#     computes ATM strike, expected move from the ATM straddle, covered-call
+#     and cash-secured-put candidate ranking, put/call ratios, liquidity
+#     scoring, and unusual-activity flags. Writes Markdown + JSON.
+python scaffold/run_one_go.py options NVDA --expiration nearest \
+    --strategy covered_call,cash_secured_put,unusual_activity
+# or: make options TICKER=NVDA EXPIRATION=nearest \
+#         STRATEGY=covered_call,cash_secured_put
 ```
 
 Add `--dry-run` (or use the `*-dry` Make targets) to validate config
@@ -258,6 +269,78 @@ Web UI: pick **retirement-funds** from the Mode dropdown, upload the
 CSV, click Submit. The CSV preview detects the roster format
 automatically and offers a one-click switch to Retirement Fund
 Analyzer mode if you uploaded one in another mode.
+
+### Options Analyzer
+
+A deterministic, read-only options-chain analyzer for a single
+underlying. **No LLM, no broker, no orders.** The default data provider
+is `yfinance`; the module exposes a small `OptionsProvider` protocol so
+future Alpaca / Polygon / OPRA integrations can drop in without
+touching the calculations or the CLI.
+
+What it computes:
+
+- **Chain summary**: underlying spot price, available expirations,
+  selected expiration (earliest on/after the as-of date when
+  `--expiration nearest`), days to expiration, total call/put rows.
+- **At-the-money snapshot**: strike closest to spot present on both
+  sides, with bid/ask/mid/IV/volume/open-interest for each leg.
+- **Expected move**: one-sigma move ≈ `0.85 × (ATM call mid + ATM put
+  mid)` — the industry rule-of-thumb. Returns
+  `data unavailable` when the ATM straddle mid cannot be computed.
+- **Put/Call ratio**: chain-level volume and open-interest ratios.
+- **Liquidity scorecard**: tight (≤10%) / wide (≥25%) bid/ask spread
+  counts, zero-volume / zero-OI rows on each side.
+- **Covered-call candidates**: ranked OTM calls. Premium yield =
+  premium / underlying; annualized = premium yield × 365 / DTE;
+  breakeven = underlying − premium. Strikes <3% OTM trigger an
+  opportunity-cost / capped-upside warning.
+- **Cash-secured-put candidates**: ranked OTM puts. Premium yield =
+  premium / strike (cash collateral). Strikes <3% below spot trigger
+  an assignment-risk warning.
+- **Unusual-activity flags**: strikes where daily volume ≥ 500
+  contracts and volume / OI ≥ 2× — *not* a predictive signal, just a
+  research hint.
+- **Bid/ask warnings**: each candidate carries per-leg warnings when
+  the spread is wide, the OI is below 50, or daily volume is zero.
+
+If the data feed is offline or the ticker has no listed options, the
+report renders a `data unavailable` banner and suppresses the
+downstream sections rather than fabricating prices.
+
+CLI (Mac / Linux):
+
+```bash
+# Default: nearest expiration, all strategies, top-5 candidates per side
+python scaffold/run_one_go.py options NVDA
+
+# Specific expiration + a strategy subset
+python scaffold/run_one_go.py options NVDA \
+    --expiration 2026-06-19 \
+    --strategy covered_call,cash_secured_put,unusual_activity
+
+# Custom output dir
+python scaffold/run_one_go.py options NVDA \
+    --output-dir ~/Downloads/options_runs
+
+# Or via Makefile
+make options TICKER=NVDA
+make options TICKER=NVDA EXPIRATION=2026-06-19 \
+    STRATEGY=covered_call,cash_secured_put
+```
+
+Web UI: pick **options** from the Mode dropdown, enter a single ticker,
+optionally tweak the **Expiration** field (`nearest` or YYYY-MM-DD),
+toggle the **Strategies** checkboxes, and click Submit. Outputs land
+under `scaffold/runs/options_analyzer_<ticker>_<stamp>.{md,json}` and
+the Markdown can be viewed in the styled report viewer.
+
+Standalone CLI:
+
+```bash
+python scaffold/options_analyzer.py --ticker NVDA --expiration nearest \
+    --strategies covered_call,cash_secured_put
+```
 
 ### Settings panel (web UI)
 
