@@ -448,6 +448,7 @@ def cmd_options(args: argparse.Namespace) -> int:
             strategies=strategies,
             top_n=args.top_n,
             title=args.title,
+            beginner=not getattr(args, "no_beginner", False),
         )
     except ValueError as exc:
         print(f"[one-go] {exc}", file=sys.stderr)
@@ -585,6 +586,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Max candidates per strategy. Default: 5.")
     p_opt.add_argument("--title", default=None,
                        help="Override the Markdown report title.")
+    p_opt.add_argument("--no-beginner", action="store_true",
+                       help="Skip the beginner tutorial / checklist "
+                            "content in the Markdown / JSON output. "
+                            "Default is ON.")
 
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
