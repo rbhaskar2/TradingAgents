@@ -52,7 +52,9 @@ UI_HOST ?= 127.0.0.1
 	retirement-funds options \
 	single-dry multi-dry portfolio-dry retirement-dry \
 	preflight preflight-net preflight-smoke ui \
-	status clean-runs clean-uploads clean-all secret-scan
+	status clean-runs clean-uploads clean-all secret-scan \
+	reports-list reports-xlsx reports-clean-unkept \
+	reports-clean-uploads reports-clean-logs
 
 help:
 	@echo "Targets:"
@@ -75,6 +77,11 @@ help:
 	@echo "  clean-uploads  Remove scaffold/uploads/* (keep the directory)"
 	@echo "  clean-all      clean-runs + clean-uploads"
 	@echo "  secret-scan    grep staged diff for likely secrets before commit"
+	@echo "  reports-list   List discovered report runs (table)"
+	@echo "  reports-xlsx   Combine reports into XLSX (XLSX=path; KEPT_ONLY=1)"
+	@echo "  reports-clean-unkept   Delete every run NOT marked kept"
+	@echo "  reports-clean-uploads  Empty scaffold/uploads"
+	@echo "  reports-clean-logs     Empty scaffold/runs/_web_logs"
 
 preflight:
 	$(ONEGO) preflight
@@ -186,3 +193,27 @@ secret-scan:
 	else \
 		echo "[secret-scan] no obvious secrets in staged diff"; \
 	fi
+
+# ----- report library helpers ------------------------------------------------
+# Discover, summarize, and tidy the artifacts in scaffold/runs.
+# All commands shell out to `run_one_go.py reports`; safe path handling
+# is enforced there. Override XLSX with `make reports-xlsx XLSX=/tmp/x.xlsx`.
+
+XLSX       ?= scaffold/runs/reports_summary.xlsx
+KEPT_ONLY  ?=
+
+reports-list:
+	$(ONEGO) reports list
+
+reports-xlsx:
+	$(ONEGO) reports export --xlsx $(XLSX) \
+		$(if $(KEPT_ONLY),--kept-only,)
+
+reports-clean-unkept:
+	$(ONEGO) reports clean --unkept --yes
+
+reports-clean-uploads:
+	$(ONEGO) reports clean --uploads --yes
+
+reports-clean-logs:
+	$(ONEGO) reports clean --logs --yes

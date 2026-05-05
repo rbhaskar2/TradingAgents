@@ -404,6 +404,97 @@ candidate row is labelled "candidate to review", not "buy". Use the
 report as a research artifact. Discuss with someone qualified before
 acting. **Paper trade first.**
 
+### Report Library — clean up, keep, and combine reports into Excel
+
+Every run drops a few files under `scaffold/runs/` (Markdown, JSON, an
+optional Word doc, plus a trade-plan sidecar when the trading-decision
+layer is on). Over time the directory fills up; the **Report Library**
+gives you one place to triage, save, and roll those artifacts up into
+a single spreadsheet.
+
+Three entry points: a CLI subcommand, Makefile shortcuts, and a
+browser page in the local web UI.
+
+#### CLI
+
+```bash
+# Newest-first table of every discovered run.
+python scaffold/run_one_go.py reports list
+# JSON output for scripting.
+python scaffold/run_one_go.py reports list --json
+
+# Mark runs as "kept" so cleanup leaves them alone. The run id is
+# the primary report path printed by `reports list`.
+python scaffold/run_one_go.py reports keep   NVDA_2026-04-15_20260415120000.json
+python scaffold/run_one_go.py reports unkeep NVDA_2026-04-15_20260415120000.json
+
+# Combine reports into an Excel workbook with key insights.
+python scaffold/run_one_go.py reports export --xlsx ~/reports.xlsx
+python scaffold/run_one_go.py reports export --xlsx ~/kept.xlsx --kept-only
+python scaffold/run_one_go.py reports export --xlsx ~/two.xlsx --runs \
+    NVDA_2026-04-15_20260415120000.json AAPL_2026-04-15_20260415120000.json
+
+# Bulk cleanup. All destructive commands require --yes.
+python scaffold/run_one_go.py reports clean --unkept   --yes  # delete every non-kept run
+python scaffold/run_one_go.py reports clean --uploads  --yes  # empty scaffold/uploads/
+python scaffold/run_one_go.py reports clean --logs     --yes  # empty scaffold/runs/_web_logs/
+python scaffold/run_one_go.py reports clean --all      --yes
+python scaffold/run_one_go.py reports clean --uploads  --yes --older-than-days 7
+
+# Delete specific runs (kept runs are skipped automatically).
+python scaffold/run_one_go.py reports delete NVDA_2026-04-15_20260415120000.json --yes
+```
+
+#### Makefile
+
+```bash
+make reports-list
+make reports-xlsx XLSX=~/reports.xlsx               # all runs
+make reports-xlsx XLSX=~/kept.xlsx KEPT_ONLY=1
+make reports-clean-unkept     # rm everything not marked kept
+make reports-clean-uploads    # rm scaffold/uploads/*
+make reports-clean-logs       # rm scaffold/runs/_web_logs/*
+```
+
+#### Web UI
+
+`http://127.0.0.1:8765/library` (also linked from the top nav). The
+page lists every run with checkboxes for bulk actions:
+
+- **Keep selected** / **Un-keep selected** — toggle the protection flag.
+- **Delete selected** — remove every file owned by the selected runs;
+  kept runs are skipped automatically. The browser prompts for confirmation.
+- **Export selected → Excel** — generate an `.xlsx` for just the
+  rows you ticked. **Export all → Excel** ignores the selection.
+- **Clean unkept / uploads / logs** — bulk cleanup.
+
+Each row also shows ticker / fund name, mode, trade date, created &
+runtime, status, signal + confidence + trade status (when a trade
+plan was generated), provider/model, source CSV (for portfolio runs),
+and a links column that opens any of the artifacts.
+
+#### Excel layout
+
+The workbook ships four sheets:
+
+| Sheet   | Contents                                                                                  |
+|---------|-------------------------------------------------------------------------------------------|
+| Summary | One row per run — ticker/fund, mode, trade date, signal, confidence, models, file paths.  |
+| Risks   | Bullish / bearish / rationale bullet lists pulled from the trade plan.                    |
+| Files   | Every artifact owned by every run (name, kind, size, mtime, relative path).               |
+| Runs    | Created/started/ended/duration timing for runtime auditing.                               |
+
+#### Safety
+
+- Every file action is restricted to `scaffold/runs/` or
+  `scaffold/uploads/`. Path traversal (`../`, absolute paths,
+  backslashes, NUL bytes) is rejected before any filesystem call.
+- `.env`, source code, settings, and runs marked **kept** cannot be
+  deleted. The UI shows a star (`★`) on kept rows.
+- The CLI requires `--yes` for every destructive subcommand, the web
+  UI prompts the browser to confirm, and the API endpoints require
+  `confirm: true` in the JSON body.
+
 ### Settings panel (web UI)
 
 The local web UI ships with a Settings page (`http://127.0.0.1:8765/settings`)
