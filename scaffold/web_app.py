@@ -38,6 +38,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import csv as _csv
 import html
 import io
 import json
@@ -83,6 +84,21 @@ _BAD_TICKERS = {"", ".", "..", "...", "...."}
 # Filenames in uploads/: timestamp + sanitized stem + .csv. We only
 # allow ASCII alnum, dash, underscore, dot in the stem.
 _FILENAME_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+# CSV preview: column names that mark the symbol. Kept in sync with
+# scaffold/portfolio_to_docx.py — covers Fidelity positions ("Symbol")
+# and retirement-plan exports ("Symbol", "Ticker", "Fund Symbol").
+_PREVIEW_SYMBOL_HEADERS = (
+    "symbol", "ticker", "security id", "security symbol", "fund symbol",
+)
+# Lines a typical positions CSV puts in the symbol column for non-position
+# rows (cash, pending activity, totals). We hide these from the preview.
+_PREVIEW_SKIP_VALUES = {
+    "", "--", "n/a", "na", "pending activity", "cash", "total",
+    "account total", "subtotal", "spaxx**", "fdrxx**",
+}
+PREVIEW_MAX_SYMBOLS = 25
+PREVIEW_MAX_BYTES = 5 * 1024 * 1024  # mirrors MAX_UPLOAD_BYTES
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +155,147 @@ def safe_upload_filename(name: str) -> str:
         cleaned = "upload"
     cleaned = cleaned[:64]
     return f"{cleaned}.csv"
+
+
+def _detect_header_row(text: str) -> int:
+    """Find the index of the first line that looks like a CSV header.
+
+    Some Fidelity exports prepend blank lines, account names, or a
+    "Date downloaded" stamp before the real header. We skip ahead until
+    we hit a row that contains one of the known symbol-column names.
+    Returns 0 if no such row is found.
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        lowered = line.lower()
+        for h in _PREVIEW_SYMBOL_HEADERS:
+            if h in lowered:
+                return i
+    return 0
+
+
+def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> dict:
+    """Inspect an uploaded CSV without running anything.
+
+    Returns a JSON-serializable summary:
+      - ``ok``: bool
+      - ``columns``: list of column names (after header detection)
+      - ``symbol_column``: name of the matched column, or None
+      - ``symbols``: first N candidate tickers from the symbol column
+      - ``symbol_count``: total count of candidate tickers
+      - ``row_count``: total non-blank rows beneath the header
+      - ``format``: ``"symbol"`` | ``"fidelity"`` | ``"unknown"``
+      - ``error``: human-readable error message if ``ok`` is False
+
+    The function never raises on malformed input — it returns an
+    ``ok=False`` payload so the UI can render a clear message. The
+    symbols list is normalized via ``validate_ticker`` and de-duplicated
+    while preserving order.
+    """
+    base: dict = {
+        "ok": False,
+        "columns": [],
+        "symbol_column": None,
+        "symbols": [],
+        "symbol_count": 0,
+        "row_count": 0,
+        "format": "unknown",
+        "error": None,
+    }
+    if not isinstance(payload, (bytes, bytearray)):
+        base["error"] = "preview requires bytes"
+        return base
+    if not payload:
+        base["error"] = "empty CSV"
+        return base
+    if len(payload) > PREVIEW_MAX_BYTES:
+        base["error"] = f"CSV exceeds {PREVIEW_MAX_BYTES // (1024 * 1024)} MB"
+        return base
+    try:
+        text = payload.decode("utf-8-sig", errors="replace")
+    except Exception as exc:  # pragma: no cover — decode never raises with replace
+        base["error"] = f"decode failed: {exc}"
+        return base
+
+    start = _detect_header_row(text)
+    body = "\n".join(text.splitlines()[start:])
+    try:
+        reader = _csv.DictReader(io.StringIO(body))
+        fieldnames = [f.strip() for f in (reader.fieldnames or []) if f and f.strip()]
+    except _csv.Error as exc:
+        base["error"] = f"could not parse CSV: {exc}"
+        return base
+    if not fieldnames:
+        base["error"] = "no header row found"
+        return base
+    base["columns"] = fieldnames
+
+    sym_col: str | None = None
+    lower_map = {f.lower(): f for f in fieldnames}
+    for h in _PREVIEW_SYMBOL_HEADERS:
+        if h in lower_map:
+            sym_col = lower_map[h]
+            break
+    if sym_col is None:
+        # Permissive partial-match fallback so "Symbol Code" still works.
+        for f in fieldnames:
+            low = f.lower()
+            if any(h in low for h in _PREVIEW_SYMBOL_HEADERS):
+                sym_col = f
+                break
+
+    if sym_col is None:
+        base["error"] = (
+            "no Symbol/Ticker column found. Expected one of: "
+            + ", ".join(_PREVIEW_SYMBOL_HEADERS)
+        )
+        base["format"] = "unknown"
+        return base
+
+    # Format heuristic: a Fidelity positions export has a "Quantity" or
+    # "Current Value" column; a clean retirement-plan CSV typically only
+    # has Symbol + Fund Name + tier/return columns.
+    lowered_cols = {f.lower() for f in fieldnames}
+    fidelity_markers = {"quantity", "current value", "% of account",
+                         "percent of account"}
+    if lowered_cols & fidelity_markers:
+        fmt = "fidelity"
+    else:
+        fmt = "symbol"
+
+    seen: set[str] = set()
+    symbols: list[str] = []
+    row_count = 0
+    for row in reader:
+        if not any((v or "").strip() for v in row.values()):
+            continue
+        row_count += 1
+        raw = (row.get(sym_col) or "").strip()
+        if not raw:
+            continue
+        low = raw.lower()
+        if low in _PREVIEW_SKIP_VALUES:
+            continue
+        # Strip trailing "*", "**" markers Fidelity adds for money funds.
+        cleaned = raw.rstrip("*").strip()
+        if not cleaned or cleaned.lower() in _PREVIEW_SKIP_VALUES:
+            continue
+        try:
+            t = validate_ticker(cleaned)
+        except ValueError:
+            continue
+        if t in seen:
+            continue
+        seen.add(t)
+        symbols.append(t)
+
+    base["ok"] = True
+    base["symbol_column"] = sym_col
+    base["symbols"] = symbols[:max_symbols]
+    base["symbol_count"] = len(symbols)
+    base["row_count"] = row_count
+    base["format"] = fmt
+    return base
 
 
 def validate_trade_date(raw: str) -> str:
@@ -303,6 +460,16 @@ class Job:
 
     # ---- dict for the JSON status API ----
     def to_dict(self) -> dict:
+        csv_name: str | None = None
+        csv_rel: str | None = None
+        if self.csv_path is not None:
+            try:
+                csv_name = self.csv_path.name
+                csv_rel = str(self.csv_path.resolve()
+                              .relative_to(UPLOADS_DIR.resolve()))
+            except (ValueError, OSError):
+                csv_name = self.csv_path.name
+                csv_rel = None
         return {
             "id": self.id,
             "mode": self.mode,
@@ -318,6 +485,8 @@ class Job:
             "quick_model": self.quick_model,
             "cancellable": self.status not in _TERMINAL_STATUSES,
             "cancel_requested": self._cancel_requested,
+            "csv_filename": csv_name,
+            "csv_rel": csv_rel,
         }
 
 
@@ -539,6 +708,149 @@ def submit_job(job: Job) -> None:
 _REPORT_EXTS = {".md", ".json", ".docx"}
 
 
+# ---------------------------------------------------------------------------
+# Calculation metadata ("Explain calculations")
+# ---------------------------------------------------------------------------
+
+
+def _read_text_safe(path: Path, *, max_bytes: int = 256 * 1024) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[:max_bytes]
+    except OSError:
+        return None
+
+
+def explain_job(job: "Job") -> dict:
+    """Best-effort calculation metadata for a single job.
+
+    The web UI never re-implements calculations — it surfaces what the
+    underlying CLI already wrote to ``scaffold/runs/...``. This function
+    inspects the artifacts the run produced (``portfolio_plan_*.csv``,
+    ``portfolio_plan_*.txt``, simulation JSON, etc.) and assembles a
+    human-readable explanation. When nothing useful is available we
+    return a clear fallback so the UI can render "details unavailable".
+    """
+    meta: dict = {
+        "job_id": job.id,
+        "mode": job.mode,
+        "tickers": list(job.tickers),
+        "deep_model": job.deep_model,
+        "quick_model": job.quick_model,
+        "csv_filename": job.csv_path.name if job.csv_path else None,
+        "sections": [],
+        "fallback": False,
+        "notes": [],
+    }
+
+    # Always include a "How the run was assembled" section — input
+    # arguments and which custom roles the depth choice activated. This
+    # is purely derived from job state so it works even before the run
+    # has produced any artifacts.
+    cmd_summary = " ".join(_shquote(x) for x in job.cmd)
+    meta["sections"].append({
+        "title": "Run inputs",
+        "kind": "inputs",
+        "rows": [
+            {"label": "Mode", "value": job.mode},
+            {"label": "Tickers", "value": ", ".join(job.tickers) or "(none — preset/CSV)"},
+            {"label": "Deep model", "value": job.deep_model or "(default)"},
+            {"label": "Quick model", "value": job.quick_model or "(default)"},
+            {"label": "CSV upload", "value": meta["csv_filename"] or "(n/a)"},
+            {"label": "Command", "value": cmd_summary, "mono": True},
+        ],
+        "caveats": [
+            "Models, depth, and ticker list are validated against allow-lists "
+            "before the subprocess is spawned. Ticker patterns must match "
+            "^[A-Za-z0-9._^-]{1,32}$.",
+        ],
+    })
+
+    # Portfolio-plan artifacts: when run_one_go.py portfolio runs, it
+    # writes portfolio_plan_<stamp>.csv + .txt next to the report. The
+    # CSV explains every include/exclude decision per ticker.
+    if job.output_dir.exists():
+        plan_csvs = sorted(
+            job.output_dir.rglob("portfolio_plan_*.csv"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        if plan_csvs:
+            plan = plan_csvs[0]
+            text = _read_text_safe(plan)
+            included: list[dict] = []
+            excluded: list[dict] = []
+            if text:
+                try:
+                    reader = _csv.DictReader(io.StringIO(text))
+                    for row in reader:
+                        bucket = included if (row.get("included") or "").lower() in (
+                            "true", "1", "yes") else excluded
+                        bucket.append({
+                            "raw": row.get("raw") or row.get("Raw") or "",
+                            "normalized": row.get("normalized") or "",
+                            "reason": row.get("reason") or "",
+                            "current_value": row.get("current_value") or "",
+                            "pct_of_account": row.get("pct_of_account") or "",
+                        })
+                except _csv.Error:
+                    pass
+            meta["sections"].append({
+                "title": "Portfolio plan",
+                "kind": "portfolio_plan",
+                "source_file": str(plan.relative_to(job.output_dir)),
+                "included": included[:50],
+                "excluded": excluded[:50],
+                "included_count": len(included),
+                "excluded_count": len(excluded),
+                "caveats": [
+                    "Inclusion uses normalized tickers (uppercase, validated). "
+                    "Filters applied in order: --exclude → --include → "
+                    "--min-value → --min-pct → --top-n.",
+                    "Money-market and cash rows are dropped as 'unrecognized "
+                    "symbol format'.",
+                ],
+            })
+
+        # Simulation artifacts: simulation_agent writes a JSON sidecar.
+        sim_jsons = sorted(
+            job.output_dir.rglob("*simulation*.json"),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
+        if sim_jsons:
+            text = _read_text_safe(sim_jsons[0])
+            params: dict = {}
+            if text:
+                try:
+                    data = json.loads(text)
+                    params = data.get("params") or data.get("parameters") or {}
+                    if not params and isinstance(data, dict):
+                        # Fallback: pull horizon/path keys directly from top level.
+                        for k in ("horizon", "horizons", "paths", "n_paths",
+                                   "vol_source", "random_seed", "seed"):
+                            if k in data:
+                                params[k] = data[k]
+                except (ValueError, TypeError):
+                    pass
+            meta["sections"].append({
+                "title": "Monte Carlo simulation",
+                "kind": "simulation",
+                "source_file": str(sim_jsons[0].relative_to(job.output_dir)),
+                "params": params,
+                "caveats": [
+                    "Simulation outputs are illustrative — paths assume the "
+                    "volatility source is representative of the holding period.",
+                    "Random seed is logged so a re-run with the same inputs "
+                    "produces the same paths.",
+                ],
+            })
+
+    if len(meta["sections"]) <= 1:
+        meta["fallback"] = True
+        meta["notes"].append(
+            "Calculation details unavailable; see raw report section.")
+
+    return meta
+
+
 def list_reports(runs_dir: Path = RUNS_DIR, limit: int = 200) -> list[dict]:
     if not runs_dir.exists():
         return []
@@ -740,6 +1052,12 @@ INDEX_HTML = """<!doctype html>
 
     <label class=\"full\" id=\"csv-row\">Positions CSV <span class=\"hint\">(portfolio mode only — max 5 MB)</span>
       <input type=\"file\" name=\"csv\" id=\"csv\" accept=\".csv\">
+      <p id=\"csv-selected\" class=\"hint csv-selected\" hidden></p>
+      <div class=\"row\" style=\"margin-top:6px\">
+        <button type=\"button\" class=\"link\" id=\"csv-preview-btn\">Preview CSV</button>
+        <span class=\"hint\">Detects Symbol/Ticker column · Fidelity or retirement-plan layouts</span>
+      </div>
+      <div id=\"csv-preview\" class=\"csv-preview\" hidden></div>
     </label>
 
     <div class=\"row\">
@@ -789,15 +1107,37 @@ STYLE_CSS = """:root {
   --warn: #f4c000;
   --fail: #ff6b6b;
   --border: #283142;
+
+  /* Typography — refined system stacks, fully offline. The serif is
+     used for long-form report bodies; the sans is used for the
+     control-panel chrome; the mono is used for code, logs, and
+     command lines. */
+  --font-sans: "Inter", "Inter var", -apple-system, BlinkMacSystemFont,
+               "SF Pro Text", "Segoe UI", "Roboto", "Helvetica Neue",
+               Arial, sans-serif;
+  --font-serif: "Source Serif Pro", "Source Serif 4", ui-serif,
+                "Iowan Old Style", "Charter", "Georgia", "Cambria",
+                "Times New Roman", serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Menlo",
+               "Consolas", "Liberation Mono", monospace;
+
+  /* Reading rhythm */
+  --reading-line: 1.7;
+  --reading-width: 72ch;
+  --content-width: 1100px;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
 body {
-  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text",
-        Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
   background: var(--bg);
   color: var(--ink);
   min-height: 100vh;
+  font-feature-settings: "ss01", "cv11", "kern";
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 header {
   padding: 18px 28px 12px;
@@ -875,7 +1215,7 @@ input, select, textarea {
   font: inherit;
   width: 100%;
 }
-textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospace; }
+textarea { resize: vertical; font-family: var(--font-mono); }
 .hint { color: var(--muted); font-weight: 400; }
 .row {
   display: flex;
@@ -888,7 +1228,7 @@ textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospa
 .check.inline { font-weight: 400; font-size: 12px; color: var(--muted); margin-left: 12px; }
 .error { color: var(--fail); margin: 8px 0 0; }
 .mono {
-  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -899,6 +1239,65 @@ textarea { resize: vertical; font-family: ui-monospace, Menlo, Consolas, monospa
   max-height: 320px;
   overflow: auto;
 }
+.csv-selected { margin: 6px 0 0; }
+.csv-selected.ok { color: var(--ok); }
+.csv-selected.fail { color: var(--fail); }
+.csv-preview {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.csv-preview h4 { margin: 0 0 4px; color: var(--ink); font-size: 13px; }
+.csv-preview .symbols {
+  font-family: var(--font-mono);
+  color: var(--ink);
+  word-break: break-word;
+}
+.csv-preview .columns { color: var(--muted); margin-top: 4px; }
+.csv-preview .err { color: var(--fail); }
+.explain-panel {
+  margin-top: 10px;
+  padding: 12px 14px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+.explain-panel h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  letter-spacing: 0.2px;
+}
+.explain-panel section { margin-top: 10px; }
+.explain-panel section:first-of-type { margin-top: 4px; }
+.explain-panel .kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; }
+.explain-panel .kv .k { color: var(--muted); }
+.explain-panel .kv .v { color: var(--ink); word-break: break-word; }
+.explain-panel .kv .v.mono { font-family: var(--font-mono); font-size: 11px; }
+.explain-panel ul { padding-left: 18px; margin: 6px 0; }
+.explain-panel li { line-height: 1.5; }
+.explain-panel .caveat { color: var(--muted); font-style: italic; }
+.explain-panel .fallback {
+  color: var(--warn); font-style: italic; padding: 6px 0;
+}
+.explain-panel table {
+  width: 100%; border-collapse: collapse; margin-top: 6px;
+  font-family: var(--font-mono); font-size: 11px;
+}
+.explain-panel th, .explain-panel td {
+  border-bottom: 1px solid var(--border);
+  padding: 4px 8px; text-align: left;
+}
+.explain-panel th { color: var(--muted); font-weight: 500; }
+.explain-btn { margin-left: 8px; }
+.csv-meta { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.csv-meta code { font-family: var(--font-mono); }
 .jobs { display: grid; gap: 10px; }
 .job {
   border: 1px solid var(--border);
@@ -952,10 +1351,86 @@ function setMode(mode) {
 $('#mode').addEventListener('change', (e) => setMode(e.target.value));
 setMode($('#mode').value);
 
+// --- CSV upload helpers ---------------------------------------------------
+// Always re-read the file from the input. The form's FileList is the
+// source of truth; we never cache the bytes between submits.
+function selectedCsvFile() {
+  const inp = $('#csv');
+  return inp && inp.files && inp.files.length ? inp.files[0] : null;
+}
+
+function showSelectedCsv() {
+  const sel = $('#csv-selected');
+  const f = selectedCsvFile();
+  if (!f) {
+    sel.hidden = true; sel.textContent = '';
+    return;
+  }
+  sel.hidden = false;
+  sel.classList.remove('fail');
+  sel.classList.add('ok');
+  sel.textContent = 'Selected: ' + f.name + ' (' + formatBytes(f.size) + ')';
+}
+
+async function previewCsv() {
+  const f = selectedCsvFile();
+  const out = $('#csv-preview');
+  if (!f) {
+    out.hidden = false;
+    out.innerHTML = '<span class="err">Pick a CSV first.</span>';
+    return;
+  }
+  out.hidden = false;
+  out.innerHTML = '<em>previewing…</em>';
+  const fd = new FormData();
+  fd.append('csv', f);
+  try {
+    const r = await fetch('/api/csv/preview', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!data.ok) {
+      out.innerHTML = '<span class="err">' + escapeHTML(data.error || 'preview failed') + '</span>';
+      return;
+    }
+    const sym = (data.symbols || []).map(escapeHTML).join(', ');
+    const more = data.symbol_count > data.symbols.length
+      ? ' <span class="hint">+ ' + (data.symbol_count - data.symbols.length) + ' more</span>'
+      : '';
+    out.innerHTML = `
+      <h4>${escapeHTML(data.filename || f.name)}</h4>
+      <div>Format: <strong>${escapeHTML(data.format)}</strong> ·
+        Symbol column: <code>${escapeHTML(data.symbol_column || '?')}</code> ·
+        ${data.symbol_count} symbols · ${data.row_count} rows</div>
+      <div class="symbols">First symbols: ${sym || '(none)'}${more}</div>
+      <div class="columns">Columns: ${(data.columns || []).map(escapeHTML).join(', ')}</div>
+    `;
+  } catch (e) {
+    out.innerHTML = '<span class="err">' + escapeHTML(String(e)) + '</span>';
+  }
+}
+
+document.addEventListener('change', (ev) => {
+  if (ev.target && ev.target.id === 'csv') {
+    showSelectedCsv();
+    // Auto-preview when the user picks a file so they see what
+    // will run — addressing "wrong stale file" surprises.
+    previewCsv();
+  }
+});
+
 $('#runForm').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const errBox = $('#submit-error');
   errBox.hidden = true; errBox.textContent = '';
+  // Defensive client-side guard: portfolio mode must have a *current*
+  // file selection. Rebuilding FormData from the form element below
+  // also guarantees we read whatever the file input has now — never
+  // a stale, previously-uploaded blob.
+  const mode = $('#mode').value;
+  if (mode === 'portfolio' && !selectedCsvFile()) {
+    errBox.textContent = 'portfolio mode requires a CSV upload — select a file before submitting';
+    errBox.hidden = false;
+    return;
+  }
   const form = new FormData(ev.target);
   try {
     const r = await fetch('/api/jobs', { method: 'POST', body: form });
@@ -967,11 +1442,23 @@ $('#runForm').addEventListener('submit', async (ev) => {
       ev.target.reset();
       $('#trade_date').value = window._defaultDate;
       setMode($('#mode').value);
+      // Reset CSV display state so a stale name does not linger.
+      $('#csv-selected').hidden = true;
+      $('#csv-selected').textContent = '';
+      $('#csv-preview').hidden = true;
+      $('#csv-preview').innerHTML = '';
       refreshJobs();
     }
   } catch (e) {
     errBox.textContent = String(e);
     errBox.hidden = false;
+  }
+});
+
+document.addEventListener('click', (ev) => {
+  if (ev.target && ev.target.id === 'csv-preview-btn') {
+    ev.preventDefault();
+    previewCsv();
   }
 });
 
@@ -992,13 +1479,18 @@ function jobHTML(j) {
   const cancelBtn = j.cancellable
     ? `<button class="link cancel-btn" data-job-id="${escapeHTML(j.id)}" type="button">${j.cancel_requested ? 'Cancelling…' : 'Cancel'}</button>`
     : '';
+  const explainBtn = `<button class="link explain-btn" data-job-id="${escapeHTML(j.id)}" type="button">Explain calculations</button>`;
   const models = (j.deep_model || j.quick_model)
     ? `<br>deep=${escapeHTML(j.deep_model || '?')} · quick=${escapeHTML(j.quick_model || '?')}`
+    : '';
+  const csvLine = j.csv_filename
+    ? `<div class="csv-meta">CSV: <code>${escapeHTML(j.csv_filename)}</code>${j.csv_rel ? ' (uploads/' + escapeHTML(j.csv_rel) + ')' : ''}</div>`
     : '';
   return `<div class="job" data-job-id="${escapeHTML(j.id)}">
     <header>
       <span class="badge ${j.status}">${j.status}</span>
       <h3>${j.mode} · ${escapeHTML(tickers)}</h3>
+      ${explainBtn}
       ${cancelBtn}
     </header>
     <div class="meta">
@@ -1006,8 +1498,78 @@ function jobHTML(j) {
       created ${j.created_at} · started ${j.started_at || '—'} · ended ${j.ended_at || '—'}
       ${j.returncode != null ? '· rc=' + j.returncode : ''}
     </div>
+    ${csvLine}
     <pre class="mono">${escapeHTML(tail || '(no output yet)')}</pre>
+    <div class="explain-slot" id="explain-${escapeHTML(j.id)}" hidden></div>
   </div>`;
+}
+
+async function showExplain(jobId) {
+  const slot = document.getElementById('explain-' + jobId);
+  if (!slot) return;
+  if (!slot.hidden) { slot.hidden = true; return; }
+  slot.hidden = false;
+  slot.innerHTML = '<div class="explain-panel"><em>loading…</em></div>';
+  try {
+    const r = await fetch('/api/jobs/' + encodeURIComponent(jobId) + '/explain');
+    const data = await r.json();
+    if (!r.ok) {
+      slot.innerHTML = '<div class="explain-panel"><span class="err">' +
+        escapeHTML(data.error || ('HTTP ' + r.status)) + '</span></div>';
+      return;
+    }
+    slot.innerHTML = explainHTML(data);
+  } catch (e) {
+    slot.innerHTML = '<div class="explain-panel"><span class="err">' +
+      escapeHTML(String(e)) + '</span></div>';
+  }
+}
+
+function explainHTML(meta) {
+  const sections = (meta.sections || []).map(s => {
+    if (s.kind === 'inputs') {
+      const rows = (s.rows || []).map(r =>
+        `<div class="k">${escapeHTML(r.label)}</div><div class="v${r.mono ? ' mono' : ''}">${escapeHTML(String(r.value))}</div>`
+      ).join('');
+      return `<section><h4>${escapeHTML(s.title)}</h4>
+        <div class="kv">${rows}</div>
+        ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
+      </section>`;
+    }
+    if (s.kind === 'portfolio_plan') {
+      const incRows = (s.included || []).map(r =>
+        `<tr><td>${escapeHTML(r.normalized || r.raw)}</td><td>${escapeHTML(r.reason)}</td>
+         <td>${escapeHTML(r.current_value)}</td><td>${escapeHTML(r.pct_of_account)}</td></tr>`
+      ).join('');
+      const excRows = (s.excluded || []).slice(0, 20).map(r =>
+        `<tr><td>${escapeHTML(r.raw)}</td><td>${escapeHTML(r.reason)}</td></tr>`
+      ).join('');
+      return `<section><h4>${escapeHTML(s.title)}</h4>
+        <div>Source: <code>${escapeHTML(s.source_file || '')}</code></div>
+        <div>Included: ${s.included_count} · Excluded: ${s.excluded_count}</div>
+        ${incRows ? '<table><thead><tr><th>ticker</th><th>reason</th><th>value</th><th>%</th></tr></thead><tbody>' + incRows + '</tbody></table>' : ''}
+        ${excRows ? '<details><summary>excluded (first 20)</summary><table><thead><tr><th>raw</th><th>reason</th></tr></thead><tbody>' + excRows + '</tbody></table></details>' : ''}
+        ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
+      </section>`;
+    }
+    if (s.kind === 'simulation') {
+      const params = s.params || {};
+      const rows = Object.keys(params).map(k =>
+        `<div class="k">${escapeHTML(k)}</div><div class="v">${escapeHTML(String(params[k]))}</div>`
+      ).join('');
+      return `<section><h4>${escapeHTML(s.title)}</h4>
+        <div>Source: <code>${escapeHTML(s.source_file || '')}</code></div>
+        <div class="kv">${rows || '<div class="k">params</div><div class="v">(none extracted)</div>'}</div>
+        ${(s.caveats || []).map(c => '<div class="caveat">' + escapeHTML(c) + '</div>').join('')}
+      </section>`;
+    }
+    return '';
+  }).join('');
+  const fallback = meta.fallback
+    ? '<div class="fallback">' + escapeHTML((meta.notes || []).join(' ') ||
+      'Calculation details unavailable; see raw report section') + '</div>'
+    : '';
+  return `<div class="explain-panel">${sections}${fallback}</div>`;
 }
 
 async function cancelJob(jobId) {
@@ -1029,10 +1591,17 @@ async function cancelJob(jobId) {
 }
 
 document.addEventListener('click', (ev) => {
-  const btn = ev.target.closest && ev.target.closest('.cancel-btn');
-  if (!btn) return;
-  ev.preventDefault();
-  cancelJob(btn.getAttribute('data-job-id'));
+  const cancelBtn = ev.target.closest && ev.target.closest('.cancel-btn');
+  if (cancelBtn) {
+    ev.preventDefault();
+    cancelJob(cancelBtn.getAttribute('data-job-id'));
+    return;
+  }
+  const explainBtn = ev.target.closest && ev.target.closest('.explain-btn');
+  if (explainBtn) {
+    ev.preventDefault();
+    showExplain(explainBtn.getAttribute('data-job-id'));
+  }
 });
 
 async function refreshReports() {
@@ -1153,6 +1722,14 @@ def render_markdown(text: str) -> str:
             r'<a href="\2" rel="noopener noreferrer">\1</a>',
             s,
         )
+        # BUY/HOLD/SELL recommendation badges — match a leading or
+        # standalone uppercase recommendation token. We only wrap the
+        # exact word so surrounding text is untouched.
+        def _badge(m: "re.Match[str]") -> str:
+            word = m.group(0)
+            cls = word.lower()
+            return f'<span class="badge-rec {cls}">{word}</span>'
+        s = re.sub(r"\b(BUY|HOLD|SELL)\b", _badge, s)
         return s
 
     for line in lines:
@@ -1207,21 +1784,93 @@ def render_markdown(text: str) -> str:
 
 
 MARKDOWN_VIEWER = """<!doctype html>
-<html><head><meta charset=\"utf-8\">
+<html lang=\"en\"><head><meta charset=\"utf-8\">
 <title>__TITLE__ — TradingAgents</title>
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
 <link rel=\"stylesheet\" href=\"/static/style.css\">
 <style>
-.viewer { max-width: 920px; margin: 24px auto; padding: 24px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
-.viewer h1, .viewer h2, .viewer h3 { color: var(--ink); }
-.viewer code { background: var(--panel-2); padding: 1px 4px; border-radius: 4px; }
-.viewer pre { background: var(--panel-2); padding: 10px; border-radius: 6px; overflow: auto; }
-.viewer table { border-collapse: collapse; }
-.viewer th, .viewer td { border: 1px solid var(--border); padding: 4px 8px; }
-.toolbar { max-width: 920px; margin: 12px auto 0; padding: 0 24px; color: var(--muted); }
-.toolbar a { color: var(--accent); }
-</style></head><body>
-<div class=\"toolbar\"><a href=\"/\">← back</a> · <a href=\"/reports/raw/__REL__\">raw</a></div>
+/* Reading view — elegant, generous, accessible. The body uses a
+   refined system serif (Source Serif Pro / ui-serif / Georgia) for
+   long-form readability; UI chrome stays sans. */
+body.reader { background: var(--bg); }
+.toolbar {
+  max-width: var(--reading-width); margin: 18px auto 0; padding: 0 24px;
+  color: var(--muted); font-size: 13px; display: flex; gap: 14px;
+  align-items: center; font-family: var(--font-sans);
+}
+.toolbar a { color: var(--accent); text-decoration: none; }
+.toolbar a:hover { text-decoration: underline; }
+.toolbar .toolbar-title { color: var(--ink); font-weight: 500;
+  font-family: var(--font-serif); margin-left: auto; }
+.viewer {
+  max-width: var(--reading-width); margin: 16px auto 48px; padding: 36px 48px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+  font-family: var(--font-serif);
+  font-size: 17px;
+  line-height: var(--reading-line);
+  color: var(--ink);
+  font-feature-settings: "kern", "liga";
+  text-rendering: optimizeLegibility;
+}
+.viewer h1, .viewer h2, .viewer h3, .viewer h4, .viewer h5, .viewer h6 {
+  font-family: var(--font-sans); color: var(--ink);
+  letter-spacing: 0.1px; line-height: 1.25;
+  margin: 1.6em 0 0.6em;
+}
+.viewer h1 { font-size: 1.85em; border-bottom: 1px solid var(--border); padding-bottom: .25em; margin-top: 0; }
+.viewer h2 { font-size: 1.4em; border-bottom: 1px solid var(--border); padding-bottom: .2em; }
+.viewer h3 { font-size: 1.18em; }
+.viewer h4 { font-size: 1.05em; color: var(--muted); }
+.viewer p { margin: 0 0 1em; }
+.viewer code {
+  font-family: var(--font-mono); font-size: .9em;
+  background: var(--panel-2); padding: 1px 6px; border-radius: 4px;
+  color: var(--ink);
+}
+.viewer pre {
+  background: var(--panel-2); padding: 14px 16px; border-radius: 8px;
+  overflow: auto; font-family: var(--font-mono); font-size: .85em;
+  line-height: 1.5; border: 1px solid var(--border);
+}
+.viewer pre code { background: transparent; padding: 0; }
+.viewer table {
+  border-collapse: collapse; width: 100%; margin: 1em 0;
+  font-family: var(--font-sans); font-size: .92em;
+}
+.viewer th, .viewer td {
+  border-bottom: 1px solid var(--border); padding: 8px 12px; text-align: left;
+}
+.viewer th { color: var(--muted); font-weight: 600; }
+.viewer ul, .viewer ol { padding-left: 1.4em; }
+.viewer li { margin: 0.25em 0; }
+.viewer blockquote {
+  border-left: 3px solid var(--accent);
+  margin: 1em 0; padding: 0.4em 0 0.4em 1em;
+  color: var(--muted); background: var(--panel-2);
+  border-radius: 0 6px 6px 0;
+}
+.viewer hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
+.viewer a { color: var(--accent); }
+/* BUY / HOLD / SELL badges — case-insensitive match injected
+   inline at render time via the Markdown renderer. */
+.viewer .badge-rec {
+  display: inline-block; padding: 1px 8px; border-radius: 999px;
+  font-family: var(--font-sans); font-size: 0.78em; font-weight: 600;
+  letter-spacing: 0.4px; vertical-align: 1px;
+}
+.viewer .badge-rec.buy  { background: #103d2a; color: var(--ok); }
+.viewer .badge-rec.hold { background: #2a2a36; color: var(--warn); }
+.viewer .badge-rec.sell { background: #3d1414; color: var(--fail); }
+@media (max-width: 760px) {
+  .viewer { padding: 22px 18px; font-size: 16px; }
+  .toolbar { padding: 0 12px; }
+}
+</style></head><body class=\"reader\">
+<div class=\"toolbar\">
+  <a href=\"/\">← back</a>
+  <a href=\"/reports/raw/__REL__\">raw</a>
+  <span class=\"toolbar-title\">__TITLE__</span>
+</div>
 <article class=\"viewer\">__BODY__</article>
 </body></html>"""
 
@@ -1342,8 +1991,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"jobs": list_jobs()})
             return
         if path.startswith("/api/jobs/"):
-            jid = path[len("/api/jobs/"):].strip("/")
-            j = get_job(jid)
+            tail = path[len("/api/jobs/"):].strip("/")
+            # /api/jobs/{id}/explain — calculation metadata
+            m = re.match(r"^([A-Za-z0-9]+)/explain/?$", tail)
+            if m:
+                j = get_job(m.group(1))
+                if not j:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"error": "no such job"})
+                    return
+                self._send_json(HTTPStatus.OK, explain_job(j))
+                return
+            j = get_job(tail)
             if not j:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "no such job"})
                 return
@@ -1363,7 +2022,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/reports/view/"):
             rel = unquote(path[len("/reports/view/"):])
             try:
-                p = safe_report_path(rel)
+                p = safe_report_path(rel, RUNS_DIR)
             except ValueError as exc:
                 self._send_text(HTTPStatus.BAD_REQUEST, f"bad path: {exc}")
                 return
@@ -1381,7 +2040,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/reports/raw/"):
             rel = unquote(path[len("/reports/raw/"):])
             try:
-                p = safe_report_path(rel)
+                p = safe_report_path(rel, RUNS_DIR)
             except ValueError as exc:
                 self._send_text(HTTPStatus.BAD_REQUEST, f"bad path: {exc}")
                 return
@@ -1401,6 +2060,46 @@ class _Handler(BaseHTTPRequestHandler):
             return
         url = urlparse(self.path)
         path = url.path
+
+        # CSV preview: POST /api/csv/preview with multipart/form-data.
+        # Inspects the uploaded CSV without saving it; the form's "csv"
+        # part is the file. Returns the preview JSON shape from
+        # ``preview_csv``. Always uses the freshly-uploaded payload so
+        # the UI cannot accidentally show a cached/older file.
+        if path == "/api/csv/preview":
+            ctype = self.headers.get("Content-Type", "")
+            clen = int(self.headers.get("Content-Length") or 0)
+            if clen <= 0 or clen > MAX_UPLOAD_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"error": "request too large or empty"})
+                return
+            body = self.rfile.read(clen)
+            if "multipart/form-data" not in ctype:
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                                {"error": "expected multipart/form-data"})
+                return
+            try:
+                form = parse_multipart(ctype, body)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": f"parse failed: {exc}"})
+                return
+            csv_field = form.get("csv")
+            if not (isinstance(csv_field, tuple) and csv_field[1]):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "no CSV file in 'csv' field"})
+                return
+            original_name, payload = csv_field
+            try:
+                safe = safe_upload_filename(original_name)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            preview = preview_csv(payload)
+            preview["filename"] = safe
+            preview["size"] = len(payload)
+            self._send_json(HTTPStatus.OK, preview)
+            return
 
         # Cancel a job — POST /api/jobs/{id}/cancel.
         m = re.match(r"^/api/jobs/([A-Za-z0-9]+)/cancel/?$", path)

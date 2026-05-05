@@ -1024,3 +1024,450 @@ class TestPreflightWrapper:
             stderr = "boom"
         out = web_app.run_preflight(runner=lambda c: _R())
         assert "error" in out
+
+
+# ---------------------------------------------------------------------------
+# CSV preview — endpoint + extraction logic
+# ---------------------------------------------------------------------------
+
+
+# Sample retirement-plan CSV matching the user's "retirement_plan_funds.csv"
+# layout: Symbol column with VTINX as the first ticker, plus the retirement-
+# specific columns (Tier, Asset Class, return percentages).
+_RETIREMENT_CSV = (
+    "Tier,Symbol,Fund Name,Inception Date,Asset Class,Category,"
+    "Currently Owned,1 Year %,3 Year %,5 Year %,10 Year/LOF %,Returns As Of\n"
+    "Tier 1,VTINX,Vanguard Target Retirement Income Fund,"
+    "2003-10-27,Asset Allocation,Target Date,Yes,5.20,3.10,4.00,4.50,2026-03-31\n"
+    "Tier 1,VTHRX,Vanguard Target Retirement 2030 Fund,"
+    "2006-06-07,Asset Allocation,Target Date,No,9.10,6.20,6.80,6.90,2026-03-31\n"
+    "Tier 2,VFIAX,Vanguard 500 Index Admiral,"
+    "2000-11-13,Domestic Equity,Large Blend,No,12.30,9.80,11.20,12.10,2026-03-31\n"
+).encode()
+
+
+_FIDELITY_CSV = (
+    "Some Account Header Line\n"
+    "\n"
+    "Symbol,Description,Quantity,Last Price,Current Value,Percent Of Account\n"
+    "AAPL,APPLE INC,100,$170.00,$17000.00,40.00%\n"
+    "MSFT,MICROSOFT CORP,50,$300.00,$15000.00,35.30%\n"
+    "Pending Activity,,,,,,\n"
+    "SPAXX**,FIDELITY GOVT MM,1000,$1.00,$1000.00,2.35%\n"
+).encode()
+
+
+@pytest.mark.unit
+class TestCsvPreview:
+    def test_retirement_csv_extracts_vtinx_first(self):
+        out = web_app.preview_csv(_RETIREMENT_CSV)
+        assert out["ok"] is True
+        assert out["symbol_column"] == "Symbol"
+        assert out["format"] == "symbol"
+        assert out["symbols"][0] == "VTINX"
+        assert out["symbol_count"] == 3
+        # Retirement columns surfaced
+        assert "Tier" in out["columns"]
+        assert "Fund Name" in out["columns"]
+
+    def test_fidelity_format_detected_and_money_market_skipped(self):
+        out = web_app.preview_csv(_FIDELITY_CSV)
+        assert out["ok"] is True
+        assert out["format"] == "fidelity"
+        assert out["symbol_column"].lower() == "symbol"
+        # SPAXX** and Pending Activity should be filtered out
+        assert "AAPL" in out["symbols"]
+        assert "MSFT" in out["symbols"]
+        assert "SPAXX" not in out["symbols"]
+        assert "PENDING" not in [s for s in out["symbols"]]
+
+    def test_csv_without_symbol_column_returns_error(self):
+        bad = b"Foo,Bar\n1,2\n3,4\n"
+        out = web_app.preview_csv(bad)
+        assert out["ok"] is False
+        assert "no Symbol/Ticker column" in (out["error"] or "")
+
+    def test_empty_payload_returns_error(self):
+        out = web_app.preview_csv(b"")
+        assert out["ok"] is False
+        assert "empty" in (out["error"] or "").lower()
+
+    def test_dedupes_and_caps_first_n(self):
+        rows = ["Symbol"]
+        for i in range(60):
+            rows.append(f"AAA{i:02d}")
+        # add a dup
+        rows.append("AAA00")
+        payload = ("\n".join(rows) + "\n").encode()
+        out = web_app.preview_csv(payload, max_symbols=5)
+        assert out["ok"] is True
+        assert len(out["symbols"]) == 5
+        assert out["symbol_count"] == 60  # dedup'd
+
+    def test_preview_endpoint_via_http(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen, Request
+            boundary = "----X"
+            body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="csv"; filename="retirement_plan_funds.csv"\r\n'
+                "Content-Type: text/csv\r\n\r\n"
+            ).encode() + _RETIREMENT_CSV + (
+                f"\r\n--{boundary}--\r\n"
+            ).encode()
+            req = Request(
+                f"http://{host}:{port}/api/csv/preview",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urlopen(req) as resp:
+                data = json.loads(resp.read())
+            assert data["ok"] is True
+            assert data["filename"] == "retirement_plan_funds.csv"
+            assert data["symbols"][0] == "VTINX"
+            assert data["format"] == "symbol"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_preview_endpoint_rejects_no_file(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen, Request
+            from urllib.error import HTTPError
+            boundary = "----X"
+            body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="other"\r\n\r\n'
+                "x\r\n"
+                f"--{boundary}--\r\n"
+            ).encode()
+            req = Request(
+                f"http://{host}:{port}/api/csv/preview",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            try:
+                urlopen(req)
+                pytest.fail("expected HTTP error")
+            except HTTPError as exc:
+                assert exc.code == 400
+                err = json.loads(exc.read())
+                assert "no CSV" in err["error"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Portfolio mode — no-file error & "stale upload not reused"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestPortfolioFileFlow:
+    def test_portfolio_without_file_raises_clear_error(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        form = {
+            "mode": "portfolio",
+            "depth": "lite",
+            "provider": "ollama",
+            "trade_date": "2026-05-01",
+            "deep_model": "qwen2.5:14b",
+            "quick_model": "qwen2.5:14b",
+            "tickers": "",
+        }
+        with pytest.raises(ValueError) as exc:
+            web_app.build_job_from_form(form)
+        assert "portfolio mode requires a CSV upload" in str(exc.value)
+
+    def test_each_submit_writes_a_new_uploads_file(self, tmp_path, monkeypatch):
+        """Two consecutive submits must produce two distinct files in UPLOADS_DIR.
+
+        This is the regression guard for "stale Portfolio_Positions.csv being
+        run again": each submit's csv_path is a freshly-written file built
+        from the *current* form payload, never an older saved one.
+        """
+        uploads = tmp_path / "uploads"
+        runs = tmp_path / "runs"
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", uploads)
+        monkeypatch.setattr(web_app, "RUNS_DIR", runs)
+        first = b"Symbol\nAAPL\n"
+        second = b"Symbol\nMSFT\n"
+        base_form = {
+            "mode": "portfolio",
+            "depth": "lite",
+            "provider": "ollama",
+            "trade_date": "2026-05-01",
+            "deep_model": "qwen2.5:14b",
+            "quick_model": "qwen2.5:14b",
+            "tickers": "",
+        }
+        # Slight delay between writes so the timestamp prefix differs.
+        time.sleep(1.1)
+        j1 = web_app.build_job_from_form({
+            **base_form, "csv": ("first.csv", first)})
+        time.sleep(1.1)
+        j2 = web_app.build_job_from_form({
+            **base_form, "csv": ("second.csv", second)})
+        assert j1.csv_path != j2.csv_path
+        assert j1.csv_path.read_bytes() == first
+        assert j2.csv_path.read_bytes() == second
+        # Both saved into UPLOADS_DIR with sanitized names
+        assert j1.csv_path.parent.resolve() == uploads.resolve()
+        assert j2.csv_path.parent.resolve() == uploads.resolve()
+
+    def test_to_dict_exposes_csv_filename(self, tmp_path, monkeypatch):
+        uploads = tmp_path / "uploads"
+        runs = tmp_path / "runs"
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", uploads)
+        monkeypatch.setattr(web_app, "RUNS_DIR", runs)
+        form = {
+            "mode": "portfolio",
+            "depth": "lite",
+            "provider": "ollama",
+            "trade_date": "2026-05-01",
+            "deep_model": "qwen2.5:14b",
+            "quick_model": "qwen2.5:14b",
+            "tickers": "",
+            "csv": ("retirement_plan_funds.csv", _RETIREMENT_CSV),
+        }
+        job = web_app.build_job_from_form(form)
+        d = job.to_dict()
+        assert d["csv_filename"] is not None
+        # sanitized: name preserved (no traversal in the test input)
+        assert d["csv_filename"].endswith("retirement_plan_funds.csv")
+        assert d["csv_rel"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Calculation details ("Explain calculations")
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestExplainJob:
+    def _make_job(self, tmp_path, *, mode="multi", tickers=None):
+        return web_app.Job(
+            cmd=["python", "run_one_go.py", mode, *(tickers or [])],
+            mode=mode,
+            tickers=tickers or ["AAPL"],
+            output_dir=tmp_path,
+            csv_path=None,
+            deep_model="qwen2.5:14b",
+            quick_model="qwen2.5:14b",
+        )
+
+    def test_explain_always_returns_inputs_section(self, tmp_path):
+        job = self._make_job(tmp_path)
+        meta = web_app.explain_job(job)
+        assert meta["job_id"] == job.id
+        kinds = [s["kind"] for s in meta["sections"]]
+        assert "inputs" in kinds
+
+    def test_explain_falls_back_when_no_artifacts(self, tmp_path):
+        job = self._make_job(tmp_path)
+        meta = web_app.explain_job(job)
+        assert meta["fallback"] is True
+        assert any("unavailable" in n.lower() for n in meta["notes"])
+
+    def test_explain_picks_up_portfolio_plan(self, tmp_path):
+        job = self._make_job(tmp_path, mode="portfolio")
+        plan_csv = tmp_path / "portfolio_plan_2026-05-01.csv"
+        plan_csv.write_text(
+            "raw,normalized,included,reason,current_value,pct_of_account\n"
+            "aapl,AAPL,true,ok,17000,40.0\n"
+            "spaxx,,false,unrecognized symbol format,1000,2.4\n"
+        )
+        meta = web_app.explain_job(job)
+        plan_sections = [s for s in meta["sections"] if s["kind"] == "portfolio_plan"]
+        assert plan_sections
+        plan = plan_sections[0]
+        assert plan["included_count"] == 1
+        assert plan["excluded_count"] == 1
+        assert plan["included"][0]["normalized"] == "AAPL"
+        assert meta["fallback"] is False
+
+    def test_explain_picks_up_simulation_params(self, tmp_path):
+        job = self._make_job(tmp_path)
+        sim = tmp_path / "AAPL_simulation.json"
+        sim.write_text(json.dumps({
+            "params": {"horizon": 252, "paths": 1000, "random_seed": 7},
+            "results": {},
+        }))
+        meta = web_app.explain_job(job)
+        sims = [s for s in meta["sections"] if s["kind"] == "simulation"]
+        assert sims
+        assert sims[0]["params"]["horizon"] == 252
+        assert sims[0]["params"]["paths"] == 1000
+
+    def test_explain_endpoint_via_http(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+        # Pre-register a job
+        job = self._make_job(web_app.RUNS_DIR)
+        web_app.register_job(job)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen
+            with urlopen(f"http://{host}:{port}/api/jobs/{job.id}/explain") as resp:
+                data = json.loads(resp.read())
+            assert data["job_id"] == job.id
+            assert any(s["kind"] == "inputs" for s in data["sections"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_explain_unknown_job_returns_404(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen
+            from urllib.error import HTTPError
+            try:
+                urlopen(f"http://{host}:{port}/api/jobs/nope/explain")
+                pytest.fail("expected 404")
+            except HTTPError as exc:
+                assert exc.code == 404
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Report rendering — fonts, BUY/HOLD/SELL badges, viewer hooks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestReportRendering:
+    def test_style_css_uses_elegant_font_stack(self):
+        css = web_app.STYLE_CSS
+        assert "--font-serif" in css
+        assert "--font-sans" in css
+        assert "--font-mono" in css
+        # Refined serif preferences before generic Georgia/Times fallback
+        assert "ui-serif" in css or "Source Serif" in css
+        assert "Inter" in css  # preferred sans
+
+    def test_viewer_uses_serif_for_long_form(self):
+        viewer = web_app.MARKDOWN_VIEWER
+        assert "var(--font-serif)" in viewer
+        assert "max-width" in viewer
+        assert "reading-line" in viewer or "line-height" in viewer
+
+    def test_render_markdown_wraps_buy_hold_sell_badges(self):
+        h = web_app.render_markdown("Recommendation: BUY today, HOLD tomorrow, SELL next week.")
+        assert 'class="badge-rec buy"' in h
+        assert 'class="badge-rec hold"' in h
+        assert 'class="badge-rec sell"' in h
+
+    def test_render_markdown_does_not_badge_lowercase(self):
+        h = web_app.render_markdown("we will buy this stock and hold it.")
+        assert "badge-rec" not in h
+
+    def test_viewer_route_serves_styled_html(self, tmp_path, monkeypatch):
+        runs = tmp_path / "runs"
+        runs.mkdir()
+        report = runs / "AAPL_2026-05-01.md"
+        report.write_text("# AAPL Report\n\nRecommendation: **BUY**\n")
+        monkeypatch.setattr(web_app, "RUNS_DIR", runs)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen
+            with urlopen(f"http://{host}:{port}/reports/view/AAPL_2026-05-01.md") as resp:
+                body = resp.read().decode()
+            assert "<h1>AAPL Report</h1>" in body
+            assert "badge-rec buy" in body
+            assert "var(--font-serif)" in body
+            # back link to index
+            assert 'href="/"' in body
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+    def test_viewer_rejects_path_traversal(self, tmp_path, monkeypatch):
+        runs = tmp_path / "runs"
+        runs.mkdir()
+        monkeypatch.setattr(web_app, "RUNS_DIR", runs)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen
+            from urllib.error import HTTPError
+            try:
+                urlopen(f"http://{host}:{port}/reports/view/..%2F..%2Fetc%2Fpasswd")
+                pytest.fail("expected error")
+            except HTTPError as exc:
+                assert exc.code == 400
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# UI HTML hooks — make sure the form/JS can find new elements by id
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestUiHooks:
+    def test_index_html_has_csv_preview_hooks(self):
+        html_text = web_app.INDEX_HTML
+        assert 'id="csv-preview"' in html_text
+        assert 'id="csv-preview-btn"' in html_text
+        assert 'id="csv-selected"' in html_text
+
+    def test_app_js_has_preview_and_explain_handlers(self):
+        js = web_app.APP_JS
+        assert "previewCsv" in js
+        assert "/api/csv/preview" in js
+        assert "showExplain" in js
+        assert "/api/jobs/" in js and "/explain" in js
