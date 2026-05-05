@@ -47,4 +47,24 @@ DEFAULT_CONFIG = {
     "tool_vendors": {
         # Example: "get_stock_data": "alpha_vantage",  # Override category default
     },
+    # Alpaca integration. SAFETY-FIRST: order placement is disabled by
+    # default and the client refuses to submit orders even when called.
+    # See tradingagents/dataflows/alpaca.py and the README "Alpaca live
+    # trading credentials" section for the full setup story.
+    #
+    # Credentials are read from environment variables only:
+    #   ALPACA_API_KEY     (fallback: APCA_API_KEY_ID)
+    #   ALPACA_SECRET_KEY  (fallback: APCA_API_SECRET_KEY)
+    "alpaca": {
+        "enabled": False,
+        "mode": "paper",                  # "paper" or "live"
+        "use_for_market_data": False,     # If True, "alpaca" becomes a vendor for get_stock_data
+        "use_for_account_snapshot": False,  # If True, scaffold reports include an account snapshot
+        "allow_order_placement": False,   # MUST stay False unless you wire your own confirmation flow
+        # Leave the URLs as None to use the documented defaults
+        # (paper-api / api / data .alpaca.markets). They exist so users
+        # behind a proxy or on a sandbox can override them.
+        "trading_base_url": None,
+        "market_data_base_url": None,
+    },
 }

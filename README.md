@@ -54,6 +54,134 @@
 
 </div>
 
+## One-go commands (macOS / Linux)
+
+The `unified-one-go-app` branch ships a single entry point,
+`scaffold/run_one_go.py`, and a top-level `Makefile`, so the whole
+program is runnable with one command. Defaults: **Ollama** as the LLM
+provider (no API key needed), **yfinance** as the data source, **Alpaca
+read-only** (no order placement, ever).
+
+```bash
+# 1. Setup checklist (Python, uv, Ollama, optional API keys)
+python scaffold/run_one_go.py setup
+# or: make setup
+
+# 2. Pre-flight health check (deps, env, Ollama, yfinance, etc.)
+python scaffold/run_one_go.py preflight                # offline
+python scaffold/run_one_go.py preflight --check-network # +Ollama+yfinance
+python scaffold/run_one_go.py preflight --smoke        # +dry-run smoke
+# or: make preflight | make preflight-net | make preflight-smoke
+# Add --json for machine-readable output, --strict to fail on warnings.
+# API key values are never printed; only whether each key is set.
+
+# 3. Smoke-test the scaffold offline (no LLM, no network)
+make test
+
+# 4. Live Alpaca quote(s) — needs ALPACA_API_KEY / ALPACA_SECRET_KEY in .env
+python scaffold/run_one_go.py quote UNH NVDA AAPL
+# or: make quote TICKERS="UNH NVDA AAPL"
+
+# 5. Single-ticker report (synthesizes config from flags)
+python scaffold/run_one_go.py single NVDA --depth lite
+# or: make single TICKER=NVDA
+
+# 6. Multi-ticker batch with all 7 custom-agent roles enabled
+python scaffold/run_one_go.py multi AAPL MSFT GOOGL --depth deep
+# or: make multi TICKERS="AAPL MSFT GOOGL" DEPTH=deep
+
+# 7. Portfolio CSV → per-ticker reports → bundled Word doc
+python scaffold/run_one_go.py portfolio --csv ~/Downloads/positions.csv
+# or: make portfolio CSV=~/Downloads/positions.csv
+
+# 8. Curated retirement-fund preset (VTI/VXUS/BND/VOO/QQQ/SCHD/VNQ)
+python scaffold/run_one_go.py retirement
+# or: make retirement
+
+# 9. Retirement Fund Analyzer — deterministic mutual-fund / target-date
+#    roster CSV analysis. NO LLM, NO network, NO orders. Reads a
+#    401(k)-style "available investment options" CSV (Symbol, Fund Name,
+#    Asset Class, Category, 1Y / 3Y / 5Y / 10Y or LOF returns) and writes
+#    Markdown + JSON (+ optional .docx via pandoc).
+python scaffold/run_one_go.py retirement-funds --csv ~/Downloads/retirement_plan_funds.csv
+# or: make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv
+```
+
+Add `--dry-run` (or use the `*-dry` Make targets) to validate config
+and library imports without calling the LLM. See the per-subcommand
+help with `python scaffold/run_one_go.py <command> --help`.
+
+Custom-agent depth levels:
+- `off`   — built-in 4 analysts only (market / social / news / fundamentals).
+- `lite`  — adds `valuation` + `simulation` (default).
+- `deep`  — adds `options`, `macro`, `valuation`, `congress_trading`,
+            `whale_activity`, `insider_trading`, `simulation`.
+
+Provider/model overrides (any subcommand): `--provider openai
+--deep-model gpt-5.4-mini --quick-model gpt-5.4-mini`. Credentials are
+loaded from `.env` at the repo root. **No automatic order placement;
+Alpaca is read-only. Educational use only — not financial advice.**
+
+For the full scaffold reference (config schema, custom agents,
+simulation knobs, Alpaca details), see [`scaffold/README.md`](scaffold/README.md).
+
+### Retirement Fund Analyzer
+
+A separate, deterministic mode for analyzing 401(k) / 403(b) mutual-fund
+rosters (NOT for stock picks). Detects CSVs with these columns:
+
+```
+Tier, Symbol, Fund Name, Inception Date, Asset Class, Category,
+Currently Owned, 1 Year %, 3 Year %, 5 Year %, 10 Year/LOF %, Returns As Of
+```
+
+When such a CSV is uploaded, the app does NOT run the stock
+TradingAgents graph. Instead it runs a no-LLM, no-network analyzer
+that:
+
+- Compares funds within the same Asset Class + Category.
+- Scores 1Y / 3Y / 5Y / 10Y or LOF returns with weighting biased
+  toward long-horizon consistency (1Y=10%, 3Y=25%, 5Y=30%, 10Y/LOF=35%).
+- Identifies redundant funds in the same category (one Core Hold +
+  followers).
+- Separates Target-Date funds from core funds (selection by target
+  year, not within-roster ranking).
+- Flags money-market / stable-value / cash-reserve funds as
+  `Cash Only` — never compared against equity or bond funds.
+- Labels each fund: `Buy / Core Hold`, `Hold`, `Reduce / Replace`,
+  or `Cash Only`.
+- Renders Performance, Benchmark / Peer, Allocation, Simplification
+  sections. Fees Analyst and Factor Analyst sections render as
+  `data unavailable` when the CSV does not include expense ratios or
+  return-series data — we never fabricate Morningstar ratings,
+  expense ratios, or external benchmarks.
+
+Outputs land under `scaffold/runs/retirement_fund_analyzer_<stem>_<stamp>.{md,json,docx}`.
+DOCX is only generated if `pandoc` is on PATH.
+
+CLI (Mac / Linux):
+
+```bash
+# Direct subcommand
+python scaffold/run_one_go.py retirement-funds \
+    --csv ~/Downloads/retirement_plan_funds.csv
+
+# Custom output dir, skip DOCX even if pandoc is installed
+python scaffold/run_one_go.py retirement-funds \
+    --csv ~/Downloads/retirement_plan_funds.csv \
+    --output-dir ~/Downloads/rf_runs --no-docx
+
+# Or via Makefile
+make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv
+make retirement-funds CSV=~/Downloads/retirement_plan_funds.csv \
+    OUTPUT_DIR=~/Downloads/rf_runs NO_DOCX=1
+```
+
+Web UI: pick **retirement-funds** from the Mode dropdown, upload the
+CSV, click Submit. The CSV preview detects the roster format
+automatically and offers a one-click switch to Retirement Fund
+Analyzer mode if you uploaded one in another mode.
+
 ## TradingAgents Framework
 
 TradingAgents is a multi-agent trading framework that mirrors the dynamics of real-world trading firms. By deploying specialized LLM-powered agents: from fundamental analysts, sentiment experts, and technical analysts, to trader, risk management team, the platform collaboratively evaluates market conditions and informs trading decisions. Moreover, these agents engage in dynamic discussions to pinpoint the optimal strategy.
@@ -156,6 +284,89 @@ Alternatively, copy `.env.example` to `.env` and fill in your keys:
 ```bash
 cp .env.example .env
 ```
+
+### Alpaca live trading credentials (read-only by default)
+
+TradingAgents can pull market data and an account snapshot from
+[Alpaca](https://alpaca.markets) so reports reflect your real account
+context. **Order placement is intentionally disabled in code** — even
+with `allow_order_placement: true` set, the client refuses to submit
+orders. Live trading requires a separate human-confirmation flow that
+this app does not provide.
+
+#### What you get
+
+- Read-only OHLCV bars from Alpaca's market data API (use as a primary
+  or fallback vendor for `get_stock_data`).
+- A read-only account snapshot (status, equity, cash, buying power,
+  open positions) appended to each run's report.
+- A provenance manifest under `alpaca` in the JSON run summary
+  recording which mode was used and that order placement is disabled.
+
+#### Setup on macOS
+
+1. Generate API keys at <https://app.alpaca.markets>. Use the **Live
+   Trading** dashboard for live keys, or the **Paper Trading**
+   dashboard for paper keys. The two are not interchangeable — a paper
+   key will not authenticate against the live URL.
+2. Add the keys to your `.env` file at the repo root:
+   ```bash
+   ALPACA_API_KEY=PK...
+   ALPACA_SECRET_KEY=...
+   # Legacy header names are accepted as fallbacks:
+   # APCA_API_KEY_ID=PK...
+   # APCA_API_SECRET_KEY=...
+   ```
+   Or export them in your shell:
+   ```bash
+   export ALPACA_API_KEY=PK...
+   export ALPACA_SECRET_KEY=...
+   ```
+   On macOS, persist them in `~/.zshrc` (or `~/.bash_profile` for bash):
+   ```bash
+   echo 'export ALPACA_API_KEY=PK...' >> ~/.zshrc
+   echo 'export ALPACA_SECRET_KEY=...' >> ~/.zshrc
+   source ~/.zshrc
+   ```
+3. Copy the example config and run a dry-run to verify wiring:
+   ```bash
+   python scaffold/run.py --config scaffold/configs/live_with_alpaca.yaml --dry-run
+   ```
+4. Verify your credentials work read-only without running the full
+   agent graph:
+   ```python
+   from tradingagents.dataflows.alpaca import AlpacaClient, load_alpaca_settings
+
+   settings = load_alpaca_settings({"alpaca": {"enabled": True, "mode": "live"}})
+   print(AlpacaClient(settings).verify_connection())
+   ```
+
+#### Config flags (under `alpaca:` in your YAML)
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Master switch — when false, nothing else takes effect. |
+| `mode` | `"paper"` | `"paper"` (paper-api.alpaca.markets) or `"live"` (api.alpaca.markets). |
+| `use_for_market_data` | `false` | If true, `alpaca` becomes a vendor option for `get_stock_data`. Add it to `data_vendors.core_stock_apis` (e.g. `"alpaca,yfinance"`) to actually route through it. |
+| `use_for_account_snapshot` | `false` | If true, the scaffold appends an account snapshot section + JSON block to each run. |
+| `allow_order_placement` | `false` | **MUST stay false.** The client refuses orders even when this is true; flipping it does not enable trading. |
+| `trading_base_url` | `null` | Override only for proxies / sandboxes; defaults to the documented URL for the chosen mode. |
+| `market_data_base_url` | `null` | Override only for proxies / sandboxes; defaults to `https://data.alpaca.markets`. |
+
+#### Safety contract
+
+- The Alpaca client (`tradingagents/dataflows/alpaca.py`) does not
+  expose any method that creates, replaces, or cancels orders. The
+  vestigial `submit_order()` always raises `AlpacaOrderPlacementDisabled`.
+- Credentials are read from environment variables only and never logged.
+- The data-source manifest written to the run JSON records that order
+  placement is inactive, regardless of config.
+
+#### Optional: `alpaca-py` SDK
+
+This repo uses `requests` directly for Alpaca to avoid an extra
+dependency. If you have `alpaca-py` installed for other tooling, that's
+fine — this module does not import it.
 
 ### CLI Usage
 
