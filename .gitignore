@@ -224,6 +224,16 @@ scaffold/runs/
 # Local web UI uploads (positions CSVs may contain private portfolio data)
 scaffold/uploads/
 
+# Signal store SQLite database (private user research history). Default
+# path is scaffold/data/signals.db; the whole data dir is gitignored to
+# defend in depth against future stores writing here. ~/.tradingagents/
+# is already covered below.
+scaffold/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # Local web UI / preflight log files (already covered via scaffold/runs/, but
 # named explicitly so a misconfigured runs path can't accidentally leak logs).
 scaffold/runs/_web_logs/

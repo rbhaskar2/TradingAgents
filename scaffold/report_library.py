@@ -884,6 +884,24 @@ AUDIT_HEADERS = [
     "Config hash", "Execution disabled", "Run timestamp",
 ]
 
+# Signal-store / backtest sheets — optional, only included when the
+# caller passes a signal store + (optional) backtest dict to
+# ``export_xlsx``.
+SIGNAL_STORE_HEADERS = [
+    "ID", "Ticker", "Trade date", "Created at", "Signal", "Confidence",
+    "Final status", "Current price", "Provider", "Mode", "Strategy",
+    "Schema version", "Risk flags", "Report",
+]
+
+BACKTEST_HORIZON_HEADERS = [
+    "Horizon (rows)", "n", "Mean return", "Median return",
+    "Min", "Max", "Benchmark mean", "Benchmark-relative mean",
+]
+
+BACKTEST_BY_SIGNAL_HEADERS = [
+    "Signal", "n", "Mean", "Median", "Hit rate",
+]
+
 
 def _excel_date(value: Any) -> Any:
     """Coerce a value to a ``datetime.date`` for Excel.
@@ -949,7 +967,12 @@ def _excel_number(value: Any) -> Any:
 
 
 def export_xlsx(
-    records: list[RunRecord], dest_path: Path, *, runs_dir: Path | None = None,
+    records: list[RunRecord],
+    dest_path: Path,
+    *,
+    runs_dir: Path | None = None,
+    signal_store: list[Any] | None = None,
+    backtest: dict[str, Any] | None = None,
 ) -> Path:
     """Write a multi-sheet Excel workbook combining ``records``.
 
@@ -1155,6 +1178,100 @@ def export_xlsx(
         for r in records
     ]
     _write_sheet("Provenance", prov_headers, prov_rows)
+
+    # Optional Signal Store / Backtest sheets — only when the caller
+    # passes them. Keeps the workbook caveat-led for users who haven't
+    # enabled the signal store yet.
+    if signal_store:
+        store_rows: list[list[Any]] = []
+        for r in signal_store:
+            d = r.to_dict() if hasattr(r, "to_dict") else dict(r)
+            flags = d.get("risk_flags") or []
+            if isinstance(flags, list):
+                flags_s = "|".join(str(x) for x in flags)
+            else:
+                flags_s = str(flags or "")
+            store_rows.append([
+                d.get("id") or "",
+                d.get("ticker") or "",
+                _excel_date(d.get("trade_date")),
+                _excel_datetime(d.get("created_at")),
+                d.get("signal") or "",
+                _excel_number(d.get("confidence")),
+                d.get("final_status") or "",
+                _excel_number(d.get("current_price")),
+                d.get("provider") or "",
+                d.get("mode") or "",
+                d.get("strategy") or "",
+                d.get("schema_version") or "",
+                flags_s,
+                d.get("report_primary_path") or "",
+            ])
+        _write_sheet("Signal Store", SIGNAL_STORE_HEADERS, store_rows,
+                     {3: "yyyy-mm-dd", 4: "yyyy-mm-dd hh:mm:ss",
+                      6: "0.0", 8: "0.00"})
+
+    if backtest:
+        # Summary block — flat key/value sheet, mirrors the CLI text
+        # render so analysts can pivot without re-running.
+        meta_headers = ["Field", "Value"]
+        meta_rows = []
+        for k in (
+            "schema_version", "horizons", "benchmark", "tca_bps_round_trip",
+            "n_signals", "n_used", "n_skipped_missing_price",
+            "n_skipped_no_horizon",
+        ):
+            v = backtest.get(k)
+            if isinstance(v, (list, tuple)):
+                v = ", ".join(str(x) for x in v)
+            meta_rows.append([k, v])
+        meta_rows.append([
+            "caveats", "\n".join(backtest.get("caveats", [])),
+        ])
+        _write_sheet("Backtest summary", meta_headers, meta_rows)
+
+        horizons = backtest.get("horizons", [])
+        fwd = backtest.get("summary", {}).get("forward_by_horizon", {})
+        bench = backtest.get("summary", {}).get("benchmark_by_horizon", {})
+        rel = backtest.get("summary", {}).get(
+            "benchmark_relative_by_horizon", {}
+        )
+        horizon_rows: list[list[Any]] = []
+        for h in horizons:
+            key = str(h)
+            row_fwd = fwd.get(key, {}) or {}
+            row_bench = bench.get(key, {}) or {}
+            row_rel = rel.get(key, {}) or {}
+            horizon_rows.append([
+                int(h),
+                row_fwd.get("n"),
+                _excel_number(row_fwd.get("mean")),
+                _excel_number(row_fwd.get("median")),
+                _excel_number(row_fwd.get("min")),
+                _excel_number(row_fwd.get("max")),
+                _excel_number(row_bench.get("mean")),
+                _excel_number(row_rel.get("mean")),
+            ])
+        _write_sheet(
+            "Backtest horizons", BACKTEST_HORIZON_HEADERS, horizon_rows,
+            {3: "0.0000", 4: "0.0000", 5: "0.0000", 6: "0.0000",
+             7: "0.0000", 8: "0.0000"},
+        )
+
+        sig_rows: list[list[Any]] = []
+        for s, st in (
+            backtest.get("summary", {}).get("by_signal", {}) or {}
+        ).items():
+            sig_rows.append([
+                s, st.get("n"),
+                _excel_number(st.get("mean")),
+                _excel_number(st.get("median")),
+                _excel_number(st.get("hit_rate")),
+            ])
+        _write_sheet(
+            "Backtest by signal", BACKTEST_BY_SIGNAL_HEADERS, sig_rows,
+            {3: "0.0000", 4: "0.0000", 5: "0.00"},
+        )
 
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)

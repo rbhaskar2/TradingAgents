@@ -3367,6 +3367,47 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
                                 {"error": str(exc)})
             return
+        if path == "/api/signals/list":
+            try:
+                import signal_store as ss  # type: ignore[import-not-found]
+                conn = ss.open_db()
+                try:
+                    rows = ss.list_signals(conn, limit=500)
+                finally:
+                    conn.close()
+                self._send_json(HTTPStatus.OK, {
+                    "signals": [r.to_dict() for r in rows],
+                    "db_path": str(ss.default_db_path()),
+                    "schema_version": ss.SIGNAL_STORE_SCHEMA_VERSION,
+                })
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            return
+        if path == "/api/signals/export.csv":
+            try:
+                import signal_store as ss  # type: ignore[import-not-found]
+                conn = ss.open_db()
+                try:
+                    rows = ss.list_signals(conn)
+                finally:
+                    conn.close()
+                tmp = SCAFFOLD / "runs" / "_web_logs" / "_signals.csv"
+                tmp.parent.mkdir(parents=True, exist_ok=True)
+                ss.export_csv(rows, tmp)
+                payload = tmp.read_bytes()
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                self._send_bytes(
+                    HTTPStatus.OK, payload, "text/csv",
+                    filename="tradingagents_signals.csv",
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            return
         if path == "/api/keys":
             # Status-only API: per-provider presence summary. Never
             # returns secret material; the only "value-like" field
@@ -3719,6 +3760,59 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 self._send_json(HTTPStatus.BAD_REQUEST,
                                 {"error": "scope must be unkept|uploads|logs"})
+                return
+
+        if path in ("/api/signals/import", "/api/signals/backtest"):
+            payload = self._read_json_body() or {}
+            try:
+                import signal_store as ss  # type: ignore[import-not-found]
+            except ImportError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": f"signal_store import: {exc}"})
+                return
+            if path == "/api/signals/import":
+                conn = ss.open_db()
+                try:
+                    result = ss.import_reports(
+                        conn, RUNS_DIR, replace=bool(payload.get("replace")),
+                    )
+                finally:
+                    conn.close()
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True, **result,
+                    "db_path": str(ss.default_db_path()),
+                })
+                return
+            if path == "/api/signals/backtest":
+                horizons = payload.get("horizons") or list(ss.DEFAULT_HORIZONS)
+                try:
+                    horizons = [int(h) for h in horizons if int(h) > 0]
+                except (TypeError, ValueError):
+                    horizons = list(ss.DEFAULT_HORIZONS)
+                bench = payload.get("benchmark") or ss.DEFAULT_BENCHMARK
+                if payload.get("no_benchmark"):
+                    bench = None
+                tca = float(payload.get("tca_bps") or 0.0)
+                conn = ss.open_db()
+                try:
+                    rows = ss.list_signals(conn)
+                finally:
+                    conn.close()
+                lookup = ss.yfinance_price_lookup()
+                try:
+                    backtest = ss.compute_forward_returns(
+                        rows, lookup,
+                        horizons=horizons, benchmark=bench,
+                        tca_bps_round_trip=tca,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                    {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True, "backtest": backtest,
+                    "n_stored": len(rows),
+                })
                 return
 
         # Cancel a job — POST /api/jobs/{id}/cancel.

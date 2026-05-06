@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Breaking changes within the 0.x line are called out explicitly.
 
+## [Unreleased]
+
+### Added
+
+- **Signal Store and Backtesting** (`scaffold/signal_store.py`). New
+  read-only SQLite store records every signal emitted by the
+  trading-decision layer (`ticker`, `trade_date`, `signal`,
+  `confidence`, `current_price`, provider/model metadata, config hash,
+  risk flags, strategy/mode, report paths, schema version) with a
+  unique index on `(ticker, trade_date, report_primary_path)` for
+  idempotent re-imports.
+- **`signals` CLI** in `run_one_go.py`: `list`, `import-reports`,
+  `backtest`, `export`. The backtest sub-command computes forward
+  returns at horizons 1 / 5 / 20 / 60 trading rows, with optional
+  benchmark-relative comparison (default `SPY`), optional flat
+  round-trip TCA bps, and offline `--prices-json` for air-gapped
+  testing. Missing prices are reported, never fabricated.
+- **Auto-append on every trade plan** — `write_trade_plan` now writes
+  to the signal store best-effort (gated by
+  `TRADINGAGENTS_SIGNAL_STORE_DISABLED`).
+- **Report Library / web UI integration** — `reports export
+  --with-signals` adds Signal Store / Backtest sheets to the workbook;
+  the local web UI exposes `/api/signals/list`, `/api/signals/import`,
+  `/api/signals/backtest`, and `/api/signals/export.csv`.
+- **Tests** — 25 new deterministic tests covering schema, idempotency,
+  forward-return math, missing-price handling, TCA application,
+  benchmark-relative math, no-private-data-leak, and CLI round-trip.
+
+### Notes
+
+- Default DB path is `scaffold/data/signals.db`; the directory is
+  gitignored. `TRADINGAGENTS_SIGNAL_DB` overrides the location.
+- No live trading or order placement. Every backtest summary is
+  caveat-led: historical, not predictive.
+
 ## [0.2.4] — 2026-04-25
 
 ### Added
