@@ -1079,6 +1079,99 @@ posture is enforced both by the broker integration (Alpaca client
 hard-codes `allow_order_placement=False`) and by the absence of any
 order-submission code in the decision layer.
 
+### Signal Store and Backtesting
+
+`scaffold/signal_store.py` adds a tiny **read-only** SQLite store that
+records every signal emitted by the trading-decision layer. The store
+exists so you can:
+
+- See every BUY / HOLD / SELL the agent graph has ever recommended for
+  a given ticker, with the model + config hash + report sidecar that
+  produced it.
+- Run an event-study **backtest** against historical price data
+  (default: yfinance, default benchmark: `SPY`) at horizons of 1 / 5 /
+  20 / 60 trading rows, with optional flat round-trip TCA in basis
+  points.
+- Dump the store to CSV / XLSX, or fold the Backtest summary into the
+  Report Library Excel workbook.
+
+**No order placement.** The store is descriptive — it never decides
+whether to trade and never calls a broker. Every realized return is
+historical; the README and the rendered summaries lead with caveats so
+nothing in this layer can be mistaken for a forecast.
+
+#### Default location and gitignore
+
+Default DB path: `scaffold/data/signals.db`. Override with the env var
+`TRADINGAGENTS_SIGNAL_DB` (e.g. `~/.tradingagents/signals.db` — both
+the `scaffold/data/` directory and `~/.tradingagents/` are gitignored).
+The DB is also created lazily on first write, so cloning the repo
+won't litter your machine until you run a real signal.
+
+To **disable** the auto-append side effect (e.g. for ephemeral test
+runs), set `TRADINGAGENTS_SIGNAL_STORE_DISABLED=1`.
+
+#### CLI
+
+```bash
+# Inspect the store (table or --json).
+python scaffold/run_one_go.py signals list
+python scaffold/run_one_go.py signals list --ticker NVDA --limit 20 --json
+
+# Bulk-import every existing trade-plan / payload JSON under runs/.
+# Idempotent on (ticker, trade_date, report_primary_path).
+python scaffold/run_one_go.py signals import-reports --runs-dir scaffold/runs
+
+# Backtest: forward returns at default horizons (1 / 5 / 20 / 60 rows),
+# benchmark-relative against SPY, optional flat TCA bps haircut.
+python scaffold/run_one_go.py signals backtest
+python scaffold/run_one_go.py signals backtest \
+    --horizons 1 5 20 60 --benchmark SPY --tca-bps 5
+python scaffold/run_one_go.py signals backtest --no-benchmark
+
+# Air-gapped backtest: feed your own price series (no yfinance call).
+# JSON shape: {"<TICKER>": {"yyyy-mm-dd": close, ...}}
+python scaffold/run_one_go.py signals backtest \
+    --prices-json prices.json --horizons 1 5 20 --json
+
+# Export the whole store.
+python scaffold/run_one_go.py signals export --out signals.csv
+python scaffold/run_one_go.py signals export --out signals.xlsx
+# Or roll the store into a Report Library workbook:
+python scaffold/run_one_go.py reports export --xlsx ~/reports.xlsx \
+    --with-signals
+```
+
+#### Schema
+
+One row per signal, schema `signal-store/v1`:
+
+`ticker`, `trade_date`, `created_at`, `signal`, `confidence`,
+`final_status`, `current_price`, `reference_price_source`, `provider`,
+`deep_model`, `quick_model`, `config_hash`, `schema_version`,
+`risk_flags`, `strategy`, `mode`, plus the trade-plan / payload report
+paths. Unique on `(ticker, trade_date, report_primary_path)` so
+re-imports never duplicate.
+
+The schema deliberately does **not** include holdings, balances, API
+keys, or free-form private notes — keeping the store distributable.
+
+#### Caveats
+
+Every backtest summary repeats them; they apply equally here:
+
+- Historical, not predictive. Past returns do not imply future
+  performance.
+- Forward returns are measured in **trading rows of the supplied price
+  series**, not calendar days, so weekends/holidays are not
+  fabricated.
+- TCA, when applied, is a flat round-trip bps haircut and does not
+  model market impact, slippage, or liquidity constraints.
+- Survivorship and selection biases in the recorded signal universe
+  are not corrected.
+- Missing prices are reported under `n_skipped_missing_price`, never
+  fabricated.
+
 ## TradingAgents Framework
 
 TradingAgents is a multi-agent trading framework that mirrors the dynamics of real-world trading firms. By deploying specialized LLM-powered agents: from fundamental analysts, sentiment experts, and technical analysts, to trader, risk management team, the platform collaboratively evaluates market conditions and informs trading decisions. Moreover, these agents engage in dynamic discussions to pinpoint the optimal strategy.

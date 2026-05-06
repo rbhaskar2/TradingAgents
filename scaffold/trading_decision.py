@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
@@ -1793,4 +1794,30 @@ def write_trade_plan(plan: dict[str, Any], json_path: Path) -> Path:
     except Exception:
         pass
     json_path.write_text(json.dumps(plan, indent=2, default=str), encoding="utf-8")
+    # Best-effort: append the new signal to the local signal store so
+    # downstream backtests can find it. Disabled with
+    # ``$TRADINGAGENTS_SIGNAL_STORE_DISABLED=1``. Failures (read-only
+    # filesystem, sqlite unavailable, etc.) never tank the run.
+    if os.environ.get("TRADINGAGENTS_SIGNAL_STORE_DISABLED", "").strip() not in (
+        "1", "true", "yes", "on",
+    ):
+        try:
+            from signal_store import (  # type: ignore[import-not-found]
+                open_db,
+                record_signal,
+                signal_record_from_trade_plan,
+            )
+
+            rec = signal_record_from_trade_plan(
+                plan,
+                report_primary_path=str(json_path.name),
+                report_trade_plan_path=str(json_path.name),
+            )
+            conn = open_db()
+            try:
+                record_signal(conn, rec)
+            finally:
+                conn.close()
+        except Exception:
+            pass
     return json_path

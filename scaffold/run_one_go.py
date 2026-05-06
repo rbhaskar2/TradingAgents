@@ -671,14 +671,40 @@ def cmd_reports(args: argparse.Namespace) -> int:
         if dest.suffix.lower() != ".xlsx":
             print("[reports] --xlsx must end in .xlsx", file=sys.stderr)
             return 2
+        signal_rows = None
+        backtest_blob = None
+        if getattr(args, "with_signals", False):
+            try:
+                import signal_store as ss  # type: ignore[import-not-found]
+
+                conn = ss.open_db(
+                    Path(args.signal_db).expanduser().resolve()
+                    if getattr(args, "signal_db", None) else ss.default_db_path()
+                )
+                try:
+                    signal_rows = ss.list_signals(conn)
+                finally:
+                    conn.close()
+            except Exception as exc:
+                print(
+                    f"[reports] could not read signal store: {exc!r}",
+                    file=sys.stderr,
+                )
         try:
-            written = rl.export_xlsx(records, dest, runs_dir=runs_dir)
+            written = rl.export_xlsx(
+                records, dest, runs_dir=runs_dir,
+                signal_store=signal_rows, backtest=backtest_blob,
+            )
         except RuntimeError as exc:
             print(f"[reports] {exc}", file=sys.stderr)
             return 3
+        extra = (
+            f"; +Signal Store ({len(signal_rows)} row(s))"
+            if signal_rows else ""
+        )
         print(
             f"[reports] wrote {written} ({len(records)} run(s), "
-            "sheets: Summary, Risks, Files, Runs)"
+            f"sheets: Summary, Risks, Files, Runs{extra})"
         )
         return 0
 
@@ -738,6 +764,154 @@ def cmd_reports(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_signals(args: argparse.Namespace) -> int:
+    """Signal store + backtest CLI.
+
+    Subcommands:
+      list           — print recent signals (table or --json)
+      import-reports — walk a runs dir, append every trade_plan / payload
+      backtest       — compute forward returns at default horizons (1/5/20/60)
+      export         — dump CSV / XLSX
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import signal_store as ss  # type: ignore[import-not-found]
+
+    db_path = (
+        Path(args.db).expanduser().resolve() if getattr(args, "db", None)
+        else ss.default_db_path()
+    )
+    sub = args.signals_command
+    conn = ss.open_db(db_path)
+    try:
+        if sub == "list":
+            recs = ss.list_signals(
+                conn,
+                ticker=getattr(args, "ticker", None),
+                signal=getattr(args, "signal", None),
+                since=getattr(args, "since", None),
+                until=getattr(args, "until", None),
+                limit=getattr(args, "limit", None),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    [r.to_dict() for r in recs], indent=2, default=str
+                ))
+                return 0
+            if not recs:
+                print(f"[signals] no signals in {db_path}")
+                return 0
+            header = (
+                f"{'ID':<5}{'TICKER':<8}{'TRADE_DATE':<12}"
+                f"{'SIGNAL':<10}{'CONF':<6}{'STATUS':<14}"
+                f"{'PROVIDER':<10}{'REPORT'}"
+            )
+            print(header)
+            print("-" * len(header))
+            for r in recs:
+                conf = (
+                    f"{r.confidence:.0f}" if r.confidence is not None else ""
+                )[:5]
+                print(
+                    f"{(str(r.id) if r.id else ''):<5}"
+                    f"{(r.ticker or '')[:7]:<8}"
+                    f"{(r.trade_date or '')[:11]:<12}"
+                    f"{(r.signal or '')[:9]:<10}"
+                    f"{conf:<6}"
+                    f"{(r.final_status or '')[:13]:<14}"
+                    f"{(r.provider or '')[:9]:<10}"
+                    f"{r.report_primary_path or ''}"
+                )
+            print(f"\n[signals] {len(recs)} row(s) — db: {db_path}")
+            return 0
+
+        if sub == "import-reports":
+            runs_dir = Path(args.runs_dir).expanduser().resolve()
+            result = ss.import_reports(
+                conn, runs_dir, replace=bool(args.replace),
+            )
+            print(
+                f"[signals] scanned={result['scanned']} "
+                f"imported={result['imported']} "
+                f"skipped={result['skipped']} "
+                f"no_signal={result['no_signal']} "
+                f"db={db_path}"
+            )
+            return 0
+
+        if sub == "backtest":
+            recs = ss.list_signals(
+                conn,
+                ticker=getattr(args, "ticker", None),
+                signal=getattr(args, "signal", None),
+                since=getattr(args, "since", None),
+                until=getattr(args, "until", None),
+            )
+            horizons = (
+                [int(h) for h in args.horizons]
+                if getattr(args, "horizons", None) else list(ss.DEFAULT_HORIZONS)
+            )
+            benchmark = (
+                None if getattr(args, "no_benchmark", False)
+                else (args.benchmark or ss.DEFAULT_BENCHMARK)
+            )
+            tca_bps = float(getattr(args, "tca_bps", 0.0) or 0.0)
+            if getattr(args, "prices_json", None):
+                prices_blob = json.loads(
+                    Path(args.prices_json).expanduser().read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+                def _lookup(t: str):
+                    return prices_blob.get(t)
+            else:
+                _lookup = ss.yfinance_price_lookup()
+            backtest = ss.compute_forward_returns(
+                recs,
+                _lookup,
+                horizons=horizons,
+                benchmark=benchmark,
+                tca_bps_round_trip=tca_bps,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(backtest, indent=2, default=str))
+                return 0
+            print(ss.render_summary_text(backtest))
+            if getattr(args, "out_xlsx", None):
+                dest = Path(args.out_xlsx).expanduser()
+                if not dest.suffix:
+                    dest = dest.with_suffix(".xlsx")
+                ss.export_xlsx(recs, dest, backtest=backtest)
+                print(f"[signals] wrote {dest}")
+            return 0
+
+        if sub == "export":
+            recs = ss.list_signals(conn)
+            if not recs:
+                print("[signals] nothing to export — store is empty",
+                      file=sys.stderr)
+                return 1
+            dest = Path(args.out).expanduser()
+            ext = dest.suffix.lower()
+            if ext == ".csv":
+                ss.export_csv(recs, dest)
+            elif ext in (".xlsx", ""):
+                if not dest.suffix:
+                    dest = dest.with_suffix(".xlsx")
+                ss.export_xlsx(recs, dest)
+            else:
+                print(f"[signals] unsupported export extension: {ext}",
+                      file=sys.stderr)
+                return 2
+            print(f"[signals] wrote {dest} ({len(recs)} row(s))")
+            return 0
+
+        print(f"[signals] unknown subcommand: {sub}", file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
+
+
 def cmd_test(_: argparse.Namespace) -> int:
     target = [
         "tests/test_scaffold_custom_agents.py",
@@ -747,6 +921,7 @@ def cmd_test(_: argparse.Namespace) -> int:
         "tests/test_alpaca_integration.py",
         "tests/test_portfolio_to_docx.py",
         "tests/test_trading_decision.py",
+        "tests/test_signal_store.py",
     ]
     cmd = [sys.executable, "-m", "pytest", *target, "-x", "--tb=short"]
     return _exec(cmd)
@@ -870,6 +1045,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional: subset of run primary paths "
              "(as shown by `reports list`).",
     )
+    rl_export.add_argument(
+        "--with-signals", action="store_true",
+        help="Append a 'Signal Store' sheet from the local signal store.",
+    )
+    rl_export.add_argument(
+        "--signal-db", default=None,
+        help="Override the signal-store DB path (default: "
+             "$TRADINGAGENTS_SIGNAL_DB or scaffold/data/signals.db).",
+    )
 
     rl_keep = rep_sub.add_parser("keep", help="Mark runs as kept (saved).")
     rl_keep.add_argument("runs", nargs="+",
@@ -969,6 +1153,90 @@ def build_parser() -> argparse.ArgumentParser:
         "path", help="Print the resolved .env file path and exit.",
     )
 
+    p_sig = sub.add_parser(
+        "signals",
+        help="Signal store + backtest (list / import / backtest / export).",
+    )
+    p_sig.add_argument(
+        "--db", default=None,
+        help="Path to the SQLite signal-store DB. Default: "
+             "$TRADINGAGENTS_SIGNAL_DB or scaffold/data/signals.db.",
+    )
+    sig_sub = p_sig.add_subparsers(dest="signals_command", required=True)
+
+    sig_list = sig_sub.add_parser(
+        "list", help="List signals (table or --json).",
+    )
+    sig_list.add_argument("--ticker", default=None)
+    sig_list.add_argument("--signal", default=None,
+                          help="Filter by signal label, e.g. BUY / HOLD.")
+    sig_list.add_argument("--since", default=None,
+                          help="Earliest trade_date (yyyy-mm-dd).")
+    sig_list.add_argument("--until", default=None,
+                          help="Latest trade_date (yyyy-mm-dd).")
+    sig_list.add_argument("--limit", type=int, default=None)
+    sig_list.add_argument("--json", action="store_true")
+
+    sig_import = sig_sub.add_parser(
+        "import-reports",
+        help="Walk a runs dir for trade_plan / payload JSON and append "
+             "every signal found.",
+    )
+    sig_import.add_argument(
+        "--runs-dir", default=str(SCAFFOLD / "runs"),
+        help="Where to discover reports. Default: scaffold/runs.",
+    )
+    sig_import.add_argument(
+        "--replace", action="store_true",
+        help="Update existing rows in place instead of skipping.",
+    )
+
+    sig_bt = sig_sub.add_parser(
+        "backtest",
+        help="Compute forward returns for stored signals at default "
+             "horizons (1/5/20/60). Read-only — no order placement.",
+    )
+    sig_bt.add_argument("--ticker", default=None)
+    sig_bt.add_argument("--signal", default=None)
+    sig_bt.add_argument("--since", default=None)
+    sig_bt.add_argument("--until", default=None)
+    sig_bt.add_argument(
+        "--horizons", nargs="*", default=None,
+        help="Horizons in trading rows. Default: 1 5 20 60.",
+    )
+    sig_bt.add_argument(
+        "--benchmark", default=None,
+        help="Benchmark ticker for relative returns. Default: SPY.",
+    )
+    sig_bt.add_argument(
+        "--no-benchmark", action="store_true",
+        help="Skip benchmark-relative computation.",
+    )
+    sig_bt.add_argument(
+        "--tca-bps", type=float, default=0.0,
+        help="Round-trip transaction cost (bps) to subtract from "
+             "every realized return. Default: 0.",
+    )
+    sig_bt.add_argument(
+        "--prices-json", default=None,
+        help="Optional path to a JSON file of {ticker: {date: close}}; "
+             "used instead of yfinance when offline / for tests.",
+    )
+    sig_bt.add_argument("--json", action="store_true")
+    sig_bt.add_argument(
+        "--out-xlsx", default=None,
+        help="Optional path to write the Signals + Backtest workbook.",
+    )
+
+    sig_export = sig_sub.add_parser(
+        "export",
+        help="Dump the signal store to CSV (.csv) or XLSX (.xlsx).",
+    )
+    sig_export.add_argument(
+        "--out", required=True,
+        help="Destination path (.csv or .xlsx).",
+    )
+
     p_pre = sub.add_parser(
         "preflight",
         help="Pre-flight health check (deps, env, Ollama, yfinance, etc.).",
@@ -1013,6 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
         "ui": cmd_ui,
         "reports": cmd_reports,
         "keys": cmd_keys,
+        "signals": cmd_signals,
     }
     handler = handlers.get(args.command)
     if handler is None:
