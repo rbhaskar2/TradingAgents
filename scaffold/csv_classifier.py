@@ -215,6 +215,66 @@ def _decode(payload: bytes | str) -> str | None:
         return None
 
 
+def _cell_to_text(value: Any) -> str:
+    """Coerce a csv.DictReader cell to a string.
+
+    DictReader emits ``None`` for short rows and a list under the key
+    ``None`` for rows with more fields than the header (overflow). This
+    helper normalizes everything to a string so callers can ``.strip()``
+    without crashing on Excel-exported CSVs.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return ",".join(_cell_to_text(v) for v in value)
+    return str(value)
+
+
+def _normalize_fieldnames(
+    raw: list[str] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Strip BOM/whitespace, drop blank/duplicate columns.
+
+    Returns ``(display, positional, notes)``:
+      * ``display`` — deduped, non-blank columns for UI / classification.
+      * ``positional`` — same length as ``raw``; blanks/duplicates get
+        synthetic unique keys (``__blank_N``/``__dup_N``) so DictReader
+        rows remain unambiguous when the cleaned name is set on
+        ``reader.fieldnames``.
+      * ``notes`` — non-fatal warnings.
+    """
+    display: list[str] = []
+    positional: list[str] = []
+    seen: set[str] = set()
+    notes: list[str] = []
+    blank = 0
+    duplicates: list[str] = []
+    for idx, f in enumerate(raw or []):
+        cleaned = f.lstrip("﻿").strip() if isinstance(f, str) else ""
+        if not cleaned:
+            blank += 1
+            positional.append(f"__blank_{idx}")
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            duplicates.append(cleaned)
+            positional.append(f"__dup_{idx}")
+            continue
+        seen.add(key)
+        display.append(cleaned)
+        positional.append(cleaned)
+    if blank:
+        notes.append(f"{blank} blank header column(s) ignored")
+    if duplicates:
+        notes.append(
+            "duplicate header column(s) ignored: "
+            + ", ".join(sorted(set(duplicates)))
+        )
+    return display, positional, notes
+
+
 def _detect_header_row(text: str) -> int:
     """Find the first line that looks like a CSV header.
 
@@ -224,7 +284,8 @@ def _detect_header_row(text: str) -> int:
       * contains an exact symbol-column token *as a whole field*, AND
       * has at least one comma (i.e. looks like a CSV header row, not
         a stray free-text sentence that happens to contain "symbol").
-    Returns 0 if nothing matches.
+    Falls back to the first non-blank line if no symbol header is found,
+    so leading blank rows (Excel exports) are still skipped.
     """
     lines = text.splitlines()
     for i, line in enumerate(lines[:30]):
@@ -241,6 +302,9 @@ def _detect_header_row(text: str) -> int:
             for h in _SYMBOL_HEADERS:
                 if f == h or f.endswith(" " + h) or f.startswith(h + " "):
                     return i
+    for i, line in enumerate(lines):
+        if line.strip():
+            return i
     return 0
 
 
@@ -290,10 +354,14 @@ def classify_csv(
     body = "\n".join(text.splitlines()[start:])
     try:
         reader = _csv.DictReader(io.StringIO(body))
-        fieldnames = [f.strip() for f in (reader.fieldnames or []) if f and f.strip()]
+        fieldnames, positional, header_notes = _normalize_fieldnames(reader.fieldnames)
+        if positional:
+            reader.fieldnames = positional
     except _csv.Error as exc:
         result.error = f"could not parse CSV: {exc}"
         return result
+    if header_notes:
+        result.notes.extend(header_notes)
     if not fieldnames:
         # Maybe a header-less single-column ticker list?
         single = _try_single_column_tickers(text)
@@ -366,8 +434,13 @@ def classify_csv(
     seen: set[str] = set()
     symbols: list[str] = []
     row_count = 0
+    saw_overflow = False
     for row in reader:
-        if not any((v or "").strip() for v in (row.values() if row else [])):
+        if not row:
+            continue
+        if None in row:
+            saw_overflow = True
+        if not any(_cell_to_text(v).strip() for v in row.values()):
             continue
         row_count += 1
         if len(preview) < 5:
@@ -377,11 +450,11 @@ def classify_csv(
             # echoes account numbers / dollar amounts back.
             redacted = {h: "(omitted)" for h in fieldnames}
             if sym_col:
-                redacted[sym_col] = (row.get(sym_col) or "").strip()
+                redacted[sym_col] = _cell_to_text(row.get(sym_col)).strip()
             preview.append(redacted)
         if sym_col is None:
             continue
-        raw_sym = (row.get(sym_col) or "").strip()
+        raw_sym = _cell_to_text(row.get(sym_col)).strip()
         norm = normalize_symbol(raw_sym)
         if norm is None:
             reason = _exclusion_reason(raw_sym)
@@ -392,6 +465,11 @@ def classify_csv(
             continue
         seen.add(norm)
         symbols.append(norm)
+    if saw_overflow:
+        result.notes.append(
+            "extra_columns: some rows had more fields than the header; "
+            "extra cells were ignored"
+        )
 
     result.symbols = symbols[:max_symbols]
     result.symbol_count = len(symbols)
@@ -511,9 +589,13 @@ def classify_csv(
 
     result.ok = False
     result.csv_type = "unsupported"
+    result.recognized_columns = list(fieldnames)
     result.error = (
-        "No Symbol/Ticker column found and no recognized format. Expected "
-        "one of: " + ", ".join(_SYMBOL_HEADERS)
+        "No Symbol/Ticker column found and no recognized format. "
+        f"Columns seen: {', '.join(fieldnames) or '(none)'}. "
+        "Expected one of: " + ", ".join(_SYMBOL_HEADERS) + ". "
+        "Tip: rename the symbol column to 'Symbol' or 'Ticker', or "
+        "switch the run to Auto mode and choose the column manually."
     )
     return result
 

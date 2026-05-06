@@ -182,7 +182,76 @@ def _detect_header_row(text: str) -> int:
         for h in _PREVIEW_SYMBOL_HEADERS:
             if h in lowered:
                 return i
+    # Fall back to the first non-blank line so leading blank rows from
+    # Excel-exported CSVs do not poison DictReader with empty fieldnames.
+    for i, line in enumerate(lines):
+        if line.strip():
+            return i
     return 0
+
+
+def _cell_to_text(value: Any) -> str:
+    """Coerce a csv.DictReader cell to a string for previewing.
+
+    DictReader can emit non-str values:
+      * ``None`` for trailing cells missing from a short row.
+      * ``list[str]`` under the special key ``None`` when a row has more
+        fields than the header (Excel export, stray commas, etc.).
+      * Anything custom subclasses might pass through.
+
+    We coerce uniformly so callers never crash on ``.strip()``.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (list, tuple)):
+        return ",".join(_cell_to_text(v) for v in value)
+    return str(value)
+
+
+def _normalize_fieldnames(
+    raw: list[str] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Clean DictReader fieldnames.
+
+    Returns ``(display_fieldnames, positional_keys, notes)``:
+      * ``display_fieldnames`` — deduped, non-blank, BOM/whitespace stripped;
+        what the UI shows.
+      * ``positional_keys`` — same length as the input; blanks become
+        ``__blank_N`` and duplicates become ``__dup_N`` so each row dict
+        still has a stable unique key per cell. Set this on
+        ``reader.fieldnames`` so row lookups work positionally.
+      * ``notes`` — human-readable warnings about anything we rewrote.
+    """
+    display: list[str] = []
+    positional: list[str] = []
+    seen: set[str] = set()
+    notes: list[str] = []
+    blank = 0
+    duplicates: list[str] = []
+    for idx, f in enumerate(raw or []):
+        cleaned = f.lstrip("﻿").strip() if isinstance(f, str) else ""
+        if not cleaned:
+            blank += 1
+            positional.append(f"__blank_{idx}")
+            continue
+        key = cleaned.lower()
+        if key in seen:
+            duplicates.append(cleaned)
+            positional.append(f"__dup_{idx}")
+            continue
+        seen.add(key)
+        display.append(cleaned)
+        positional.append(cleaned)
+    if blank:
+        notes.append(f"{blank} blank header column(s) ignored")
+    if duplicates:
+        notes.append(
+            "duplicate header column(s) ignored: "
+            + ", ".join(sorted(set(duplicates)))
+        )
+    return display, positional, notes
 
 
 def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> dict:
@@ -212,6 +281,7 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
         "row_count": 0,
         "format": "unknown",
         "error": None,
+        "warnings": [],
     }
     if not isinstance(payload, (bytes, bytearray)):
         base["error"] = "preview requires bytes"
@@ -232,7 +302,9 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
     body = "\n".join(text.splitlines()[start:])
     try:
         reader = _csv.DictReader(io.StringIO(body))
-        fieldnames = [f.strip() for f in (reader.fieldnames or []) if f and f.strip()]
+        fieldnames, positional, header_notes = _normalize_fieldnames(reader.fieldnames)
+        if positional:
+            reader.fieldnames = positional
     except _csv.Error as exc:
         base["error"] = f"could not parse CSV: {exc}"
         return base
@@ -240,6 +312,8 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
         base["error"] = "no header row found"
         return base
     base["columns"] = fieldnames
+    if header_notes:
+        base["warnings"].extend(header_notes)
 
     sym_col: str | None = None
     lower_map = {f.lower(): f for f in fieldnames}
@@ -257,8 +331,12 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
 
     if sym_col is None:
         base["error"] = (
-            "no Symbol/Ticker column found. Expected one of: "
+            "No Symbol/Ticker column found. "
+            f"Recognized columns: {', '.join(fieldnames) or '(none)'}. "
+            "Expected one of: "
             + ", ".join(_PREVIEW_SYMBOL_HEADERS)
+            + ". Tip: rename your symbol column to 'Symbol' or 'Ticker', "
+            "or pick the column manually and switch to Auto mode."
         )
         base["format"] = "unknown"
         return base
@@ -277,11 +355,19 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
     seen: set[str] = set()
     symbols: list[str] = []
     row_count = 0
+    saw_overflow = False
     for row in reader:
-        if not any((v or "").strip() for v in row.values()):
+        if not row:
+            continue
+        # csv.DictReader emits overflow cells under the special key
+        # ``None`` as a list when a row has more fields than the header.
+        # Track it (so we can warn) and treat its contents as text.
+        if None in row:
+            saw_overflow = True
+        if not any(_cell_to_text(v).strip() for v in row.values()):
             continue
         row_count += 1
-        raw = (row.get(sym_col) or "").strip()
+        raw = _cell_to_text(row.get(sym_col)).strip()
         if not raw:
             continue
         low = raw.lower()
@@ -299,6 +385,11 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
             continue
         seen.add(t)
         symbols.append(t)
+    if saw_overflow:
+        base["warnings"].append(
+            "extra_columns: some rows had more fields than the header; "
+            "extra cells were ignored"
+        )
 
     base["ok"] = True
     base["symbol_column"] = sym_col
