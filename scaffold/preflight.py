@@ -485,6 +485,59 @@ def check_data_providers(
     )
 
 
+def check_api_keys(
+    env_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> CheckResult:
+    """Per-provider key-presence summary, redacted by name.
+
+    Uses ``scaffold/keys_manager.py`` so the provider list, the
+    presence rules, and the redaction policy live in exactly one place.
+    The ``detail`` payload only ever contains env-var *names* and a
+    boolean ``present`` flag — never any secret material.
+    """
+    try:
+        sys.path.insert(0, str(SCAFFOLD))
+        import keys_manager  # type: ignore[import-not-found]
+    except Exception as exc:  # noqa: BLE001
+        return _result(
+            "api_keys",
+            FAIL,
+            f"failed to import scaffold/keys_manager.py: {exc}",
+        )
+    rows = keys_manager.provider_status(env_path=env_path, env=env)
+    ready = [r.name for r in rows if r.ready]
+    detail: dict[str, Any] = {
+        "providers": [
+            {
+                "name": r.name,
+                "label": r.label,
+                "ready": r.ready,
+                "missing": list(r.missing),
+                "keys": [
+                    {"name": k.name, "present": k.present, "source": k.source}
+                    for k in r.keys
+                ],
+            }
+            for r in rows
+        ],
+        "ready_providers": ready,
+    }
+    if not ready:
+        return _result(
+            "api_keys",
+            WARN,
+            "no provider fully configured — run `keys set <provider>`",
+            **detail,
+        )
+    return _result(
+        "api_keys",
+        OK,
+        f"ready: {', '.join(ready)}",
+        **detail,
+    )
+
+
 def check_pandoc(which: Callable[[str], str | None] | None = None) -> CheckResult:
     look = which or shutil.which
     found = look("pandoc")
@@ -639,6 +692,7 @@ def run_all_checks(*, network: bool, smoke: bool) -> list[CheckResult]:
         check_key_files(),
         check_packages(),
         check_env_file(),
+        check_api_keys(),
         check_alpaca_cli(),
         check_data_providers(),
         check_pandoc(),
