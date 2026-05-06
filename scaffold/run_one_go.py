@@ -541,6 +541,169 @@ def cmd_options(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_csv(args: argparse.Namespace) -> int:
+    """CSV auto-identifier subcommand.
+
+    ``csv inspect --csv FILE`` prints the classifier output as JSON
+    (with ``--json``) or as a human-readable summary.
+
+    ``csv run --csv FILE --auto`` classifies the CSV and runs the
+    recommended subcommand in-process (retirement-funds analyzer,
+    portfolio-to-docx, multi run, etc.). When ``--auto`` is omitted,
+    behaves like ``inspect`` (prints what it *would* run).
+
+    The CSV is read once with a hard 5 MB cap; nothing is logged from
+    the file contents beyond column names, symbol candidates, and
+    exclusion reasons.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import csv_classifier  # type: ignore[import-not-found]
+
+    csv_path = Path(args.csv).expanduser().resolve()
+    if not csv_path.exists():
+        print(f"[one-go] csv file not found: {csv_path}", file=sys.stderr)
+        return 2
+    if csv_path.is_dir():
+        print(f"[one-go] csv path is a directory: {csv_path}", file=sys.stderr)
+        return 2
+    try:
+        size = csv_path.stat().st_size
+    except OSError as exc:
+        print(f"[one-go] cannot stat csv: {exc}", file=sys.stderr)
+        return 2
+    if size > csv_classifier.MAX_BYTES:
+        mb = csv_classifier.MAX_BYTES // (1024 * 1024)
+        print(f"[one-go] csv exceeds {mb} MB cap", file=sys.stderr)
+        return 2
+    payload = csv_path.read_bytes()
+    result = csv_classifier.classify_csv(payload)
+
+    if args.csv_command == "inspect":
+        if getattr(args, "json", False):
+            print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+        else:
+            _print_classifier_human(result)
+        return 0 if result.ok else 1
+
+    # csv_command == "run"
+    if getattr(args, "json", False):
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    else:
+        _print_classifier_human(result)
+
+    if not getattr(args, "auto", False):
+        print("[one-go] --auto not set; nothing to run")
+        return 0
+    if not csv_classifier.is_safe_for_auto_route(result):
+        print(
+            "[one-go] classifier confidence too low to auto-run "
+            f"(csv_type={result.csv_type}, "
+            f"confidence={result.confidence:.2f}). Re-run with the "
+            "specific subcommand if you want to proceed.",
+            file=sys.stderr,
+        )
+        return 2
+
+    recommended = result.recommended_mode
+    print(f"[one-go] auto-routing to: {recommended}")
+    if recommended == "retirement-funds":
+        ns = argparse.Namespace(
+            csv=str(csv_path),
+            output_dir=getattr(args, "output_dir", str(SCAFFOLD / "runs")),
+            no_docx=getattr(args, "no_docx", False),
+            title=getattr(args, "title", None),
+        )
+        return cmd_retirement_funds(ns)
+    if recommended == "portfolio":
+        # Re-use cmd_portfolio with sensible defaults derived from the
+        # current settings; users who want non-defaults should call
+        # ``run_one_go.py portfolio --csv ... `` directly.
+        saved = user_settings.load_settings()
+        today = today_iso()
+        ns = argparse.Namespace(
+            csv=str(csv_path),
+            output_docx=None,
+            min_value=None,
+            top_n=None,
+            trade_date=user_settings.resolve_trade_date(saved, today),
+            depth=saved.default_run_depth,
+            provider=saved.default_provider,
+            deep_model=saved.default_deep_model,
+            quick_model=saved.default_quick_model,
+            language=saved.language,
+            language_guard=saved.language_guard_mode,
+            output_dir=getattr(args, "output_dir", str(SCAFFOLD / "runs")),
+            dry_run=getattr(args, "dry_run", False),
+            default_trade_date=None,
+        )
+        return cmd_portfolio(ns)
+    if recommended in ("multi", "single") and result.symbols:
+        saved = user_settings.load_settings()
+        today = today_iso()
+        ns = argparse.Namespace(
+            tickers=list(result.symbols),
+            ticker=result.symbols[0] if recommended == "single" else None,
+            trade_date=user_settings.resolve_trade_date(saved, today),
+            depth=saved.default_run_depth,
+            provider=saved.default_provider,
+            deep_model=saved.default_deep_model,
+            quick_model=saved.default_quick_model,
+            language=saved.language,
+            language_guard=saved.language_guard_mode,
+            output_dir=getattr(args, "output_dir", str(SCAFFOLD / "runs")),
+            dry_run=getattr(args, "dry_run", False),
+            default_trade_date=None,
+        )
+        return cmd_multi(ns) if recommended == "multi" else cmd_single(ns)
+    if recommended == "options" and result.symbols:
+        ns = argparse.Namespace(
+            ticker=result.symbols[0],
+            expiration="nearest",
+            strategy=None,
+            output_dir=getattr(args, "output_dir", str(SCAFFOLD / "runs")),
+            top_n=5,
+            title=None,
+            no_beginner=False,
+        )
+        return cmd_options(ns)
+    print(
+        f"[one-go] no auto-runner registered for recommended mode "
+        f"{recommended!r}; re-run with the specific subcommand",
+        file=sys.stderr,
+    )
+    return 2
+
+
+def _print_classifier_human(result) -> None:
+    """Concise multi-line summary of a ClassifierResult — no private values."""
+    print(f"[one-go] csv_type:        {result.csv_type}")
+    print(f"[one-go] confidence:      {result.confidence:.2f}")
+    print(f"[one-go] recommended:     {result.recommended_mode}")
+    print(f"[one-go] symbol_column:   {result.symbol_column}")
+    print(f"[one-go] symbol_count:    {result.symbol_count}")
+    print(f"[one-go] row_count:       {result.row_count}")
+    if result.symbols:
+        preview = ", ".join(result.symbols[:10])
+        more = (
+            f" (+{result.symbol_count - len(result.symbols[:10])} more)"
+            if result.symbol_count > 10 else ""
+        )
+        print(f"[one-go] symbols:         {preview}{more}")
+    if result.recognized_columns:
+        print(f"[one-go] recognized:      {', '.join(result.recognized_columns)}")
+    if result.missing_columns:
+        print(f"[one-go] missing:         {', '.join(result.missing_columns)}")
+    if result.excluded_rows:
+        print(f"[one-go] excluded_rows:   {len(result.excluded_rows)}")
+        for row in result.excluded_rows[:5]:
+            print(f"[one-go]   - {row.get('reason', '')}")
+    if result.notes:
+        for note in result.notes:
+            print(f"[one-go] note:           {note}")
+    if result.error:
+        print(f"[one-go] error:          {result.error}")
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     """Discover available models for a provider (or all of them).
 
@@ -1160,6 +1323,37 @@ def build_parser() -> argparse.ArgumentParser:
                             "content in the Markdown / JSON output. "
                             "Default is ON.")
 
+    p_csv = sub.add_parser(
+        "csv",
+        help="CSV auto-identifier (inspect / run --auto).",
+    )
+    csv_sub = p_csv.add_subparsers(dest="csv_command", required=True)
+    p_csv_insp = csv_sub.add_parser(
+        "inspect",
+        help="Classify a CSV (retirement / portfolio / ticker list / options) "
+             "and print a summary. Read-only.",
+    )
+    p_csv_insp.add_argument("--csv", required=True, help="Path to CSV file.")
+    p_csv_insp.add_argument("--json", action="store_true",
+                            help="Emit the full classifier dict as JSON.")
+    p_csv_run = csv_sub.add_parser(
+        "run",
+        help="Inspect a CSV and (with --auto) run the recommended subcommand.",
+    )
+    p_csv_run.add_argument("--csv", required=True, help="Path to CSV file.")
+    p_csv_run.add_argument("--auto", action="store_true",
+                           help="Auto-route to the recommended subcommand.")
+    p_csv_run.add_argument("--json", action="store_true",
+                           help="Print the classifier dict as JSON before running.")
+    p_csv_run.add_argument("--output-dir", default=str(SCAFFOLD / "runs"),
+                           help="Where to write outputs. Default: scaffold/runs.")
+    p_csv_run.add_argument("--no-docx", action="store_true",
+                           help="(retirement-funds) skip DOCX render.")
+    p_csv_run.add_argument("--title", default=None,
+                           help="(retirement-funds) override report title.")
+    p_csv_run.add_argument("--dry-run", action="store_true",
+                           help="(portfolio/multi/single) dry-run flag.")
+
     sub.add_parser("test", help="Run the scaffold unit tests (offline).")
 
     p_rep = sub.add_parser(
@@ -1507,6 +1701,7 @@ def main(argv: list[str] | None = None) -> int:
         "retirement": cmd_retirement,
         "retirement-funds": cmd_retirement_funds,
         "options": cmd_options,
+        "csv": cmd_csv,
         "test": cmd_test,
         "preflight": cmd_preflight,
         "ui": cmd_ui,

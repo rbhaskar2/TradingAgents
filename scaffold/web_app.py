@@ -79,6 +79,7 @@ from _defaults import default_ollama_model  # noqa: E402
 import settings as user_settings  # noqa: E402
 import keys_manager  # noqa: E402
 import model_discovery  # noqa: E402
+import csv_classifier  # noqa: E402
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — positions CSVs are small.
@@ -309,6 +310,12 @@ def preview_csv(payload: bytes, *, max_symbols: int = PREVIEW_MAX_SYMBOLS) -> di
     # Class / Category + period-returns columns), surface that so the
     # UI can suggest the dedicated Retirement Fund Analyzer mode.
     base["is_retirement_roster"] = _is_retirement_roster(payload)
+    # Centralized classifier output — preferred by the UI for routing.
+    try:
+        cls = csv_classifier.classify_csv(payload).to_dict()
+    except Exception as exc:  # pragma: no cover — classifier never raises
+        cls = {"ok": False, "error": str(exc), "csv_type": "unsupported"}
+    base["classification"] = cls
     return base
 
 
@@ -353,7 +360,7 @@ _ALLOWED_PROVIDERS = {
 _ALLOWED_DEPTHS = {"off", "lite", "deep"}
 _ALLOWED_MODES = {
     "single", "multi", "portfolio", "retirement", "retirement-funds",
-    "options",
+    "options", "auto",
 }
 # Strategies surfaced through the UI for the deterministic options
 # analyzer. Kept in sync with scaffold.options_analyzer.ALLOWED_STRATEGIES.
@@ -1279,6 +1286,7 @@ INDEX_HTML = """<!doctype html>
     <div class=\"grid\">
       <label>Mode
         <select name=\"mode\" id=\"mode\">
+          <option value=\"auto\">auto — detect mode from uploaded CSV</option>
           <option value=\"single\">single — one ticker</option>
           <option value=\"multi\" selected>multi — list of tickers</option>
           <option value=\"portfolio\">portfolio — CSV upload</option>
@@ -1767,9 +1775,32 @@ footer {
 APP_JS = """const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
+// Classifier-recommended mode → run-form mode value. Kept in sync with
+// scaffold/web_app.py::_CLASSIFIER_TO_RUN_MODE.
+const CLASSIFIER_TO_MODE = {
+  'retirement-funds': 'retirement-funds',
+  'portfolio': 'portfolio',
+  'options': 'options',
+  'multi': 'multi',
+  'single': 'single',
+};
+
+function csvTypeLabel(t) {
+  switch (t) {
+    case 'retirement_funds': return 'Retirement mutual-fund roster';
+    case 'brokerage_positions': return 'Brokerage stock portfolio';
+    case 'ticker_list': return 'Generic ticker list';
+    case 'options_watchlist': return 'Options watchlist';
+    case 'signals_export': return 'Saved signal export';
+    case 'ambiguous': return 'Ambiguous CSV';
+    case 'unsupported': return 'Unsupported CSV';
+    default: return t || 'unknown';
+  }
+}
+
 function setMode(mode) {
   const csvRow = $('#csv-row');
-  const csvNeeded = (mode === 'portfolio' || mode === 'retirement-funds');
+  const csvNeeded = (mode === 'portfolio' || mode === 'retirement-funds' || mode === 'auto');
   csvRow.style.display = csvNeeded ? '' : 'none';
   const optRow = $('#options-row');
   if (optRow) optRow.hidden = (mode !== 'options');
@@ -1850,25 +1881,50 @@ async function previewCsv() {
     const more = data.symbol_count > data.symbols.length
       ? ' <span class="hint">+ ' + (data.symbol_count - data.symbols.length) + ' more</span>'
       : '';
+    const cls = data.classification || {};
+    const detectedTitle = csvTypeLabel(cls.csv_type || 'unknown');
+    const conf = (cls.confidence != null) ? Math.round(cls.confidence * 100) + '%' : '?';
+    const recommended = cls.recommended_mode || '';
+    const cur = $('#mode').value;
     let suggestion = '';
-    if (data.is_retirement_roster) {
-      const cur = $('#mode').value;
-      if (cur !== 'retirement-funds') {
+    if (recommended && CLASSIFIER_TO_MODE[recommended]) {
+      const targetMode = CLASSIFIER_TO_MODE[recommended];
+      if (cur !== targetMode && cur !== 'auto') {
         suggestion = '<div class="csv-suggest">' +
-          'This looks like a retirement-plan fund roster. ' +
-          '<button type="button" class="link" id="csv-suggest-btn">Switch to Retirement Fund Analyzer</button>' +
+          'Recommended mode: <strong>' + escapeHTML(targetMode) + '</strong>. ' +
+          '<button type="button" class="link" id="csv-suggest-btn" data-target="' +
+          escapeHTML(targetMode) + '">Use recommended mode</button>' +
           '</div>';
       } else {
-        suggestion = '<div class="csv-suggest ok">Retirement-plan roster detected — Retirement Fund Analyzer mode is selected.</div>';
+        suggestion = '<div class="csv-suggest ok">Mode <strong>' +
+          escapeHTML(targetMode) +
+          '</strong> matches the recommendation.</div>';
       }
+    } else if (cls.csv_type === 'unsupported' || cls.csv_type === 'ambiguous') {
+      suggestion = '<div class="csv-suggest err">' +
+        'Unsupported / ambiguous CSV: ' +
+        escapeHTML(cls.error || 'no recommended mode') +
+        '. Pick a mode manually if you want to proceed.</div>';
+    }
+    let exclusions = '';
+    if (cls.excluded_rows && cls.excluded_rows.length) {
+      exclusions = '<details class="csv-exclusions"><summary>' +
+        cls.excluded_rows.length + ' row(s) excluded</summary><ul>' +
+        cls.excluded_rows.slice(0, 10).map((r) =>
+          '<li>' + escapeHTML(r.reason || '') + '</li>').join('') +
+        '</ul></details>';
     }
     out.innerHTML = `
       <h4>${escapeHTML(data.filename || f.name)}</h4>
+      <div class="csv-detect"><strong>Detected:</strong> ${escapeHTML(detectedTitle)} ·
+        confidence ${escapeHTML(conf)} ·
+        recommended: <code>${escapeHTML(recommended || 'none')}</code></div>
       <div>Format: <strong>${escapeHTML(data.format)}</strong> ·
         Symbol column: <code>${escapeHTML(data.symbol_column || '?')}</code> ·
         ${data.symbol_count} symbols · ${data.row_count} rows</div>
       <div class="symbols">First symbols: ${sym || '(none)'}${more}</div>
       <div class="columns">Columns: ${(data.columns || []).map(escapeHTML).join(', ')}</div>
+      ${exclusions}
       ${suggestion}
     `;
   } catch (e) {
@@ -1894,7 +1950,7 @@ $('#runForm').addEventListener('submit', async (ev) => {
   // also guarantees we read whatever the file input has now — never
   // a stale, previously-uploaded blob.
   const mode = $('#mode').value;
-  if ((mode === 'portfolio' || mode === 'retirement-funds') && !selectedCsvFile()) {
+  if ((mode === 'portfolio' || mode === 'retirement-funds' || mode === 'auto') && !selectedCsvFile()) {
     errBox.textContent = mode + ' mode requires a CSV upload — select a file before submitting';
     errBox.hidden = false;
     return;
@@ -1939,8 +1995,9 @@ document.addEventListener('click', (ev) => {
   }
   if (ev.target && ev.target.id === 'csv-suggest-btn') {
     ev.preventDefault();
-    $('#mode').value = 'retirement-funds';
-    setMode('retirement-funds');
+    const target = ev.target.getAttribute('data-target') || 'retirement-funds';
+    $('#mode').value = target;
+    setMode(target);
     previewCsv();
   }
 });
@@ -3889,6 +3946,43 @@ class _Handler(BaseHTTPRequestHandler):
         # part is the file. Returns the preview JSON shape from
         # ``preview_csv``. Always uses the freshly-uploaded payload so
         # the UI cannot accidentally show a cached/older file.
+        # Classifier-only endpoint. Same wire format as /api/csv/preview
+        # but returns *only* the classifier dict (no preview symbols
+        # list duplicated). Useful for the CLI / external tools.
+        if path == "/api/csv/classify":
+            ctype = self.headers.get("Content-Type", "")
+            clen = int(self.headers.get("Content-Length") or 0)
+            if clen <= 0 or clen > MAX_UPLOAD_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                                {"error": "request too large or empty"})
+                return
+            body = self.rfile.read(clen)
+            if "multipart/form-data" not in ctype:
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                                {"error": "expected multipart/form-data"})
+                return
+            try:
+                form = parse_multipart(ctype, body)
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": f"parse failed: {exc}"})
+                return
+            csv_field = form.get("csv")
+            if not (isinstance(csv_field, tuple) and csv_field[1]):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "no CSV file in 'csv' field"})
+                return
+            original_name, payload = csv_field
+            try:
+                safe = safe_upload_filename(original_name)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            cls = csv_classifier.classify_csv(payload).to_dict()
+            cls["filename"] = safe
+            self._send_json(HTTPStatus.OK, cls)
+            return
+
         if path == "/api/csv/preview":
             ctype = self.headers.get("Content-Type", "")
             clen = int(self.headers.get("Content-Length") or 0)
@@ -4328,26 +4422,49 @@ def build_job_from_form(form: dict) -> Job:
     )
 
     csv_path: Path | None = None
-    if mode in ("portfolio", "retirement-funds"):
+    if mode in ("portfolio", "retirement-funds", "auto"):
         csv_field = form.get("csv")
         if not (isinstance(csv_field, tuple) and csv_field[1]):
             raise ValueError(f"{mode} mode requires a CSV upload")
         original_name, payload = csv_field
         if len(payload) > MAX_UPLOAD_BYTES:
             raise ValueError("uploaded CSV exceeds 5 MB limit")
-        # Auto-redirect a retirement-plan roster CSV uploaded under
-        # `portfolio` mode to the deterministic Retirement Fund
-        # Analyzer. The user uploaded a 401(k)/403(b) roster; running
-        # it through the stock TradingAgents graph would produce
-        # nonsense. The UI also offers a one-click switch button, but
-        # this is the safety net for users who skip the preview step.
-        if mode == "portfolio" and _is_retirement_roster(payload):
+        # Use the centralized classifier for routing. ``auto`` defers
+        # entirely to the classifier; ``portfolio`` accepts the
+        # classifier's recommendation when it's a retirement-roster /
+        # ticker-list / options CSV (running those through the stock
+        # TradingAgents graph would produce nonsense). The UI also
+        # offers a one-click switch button, but this is the safety net
+        # for users who skip the preview step.
+        cls = csv_classifier.classify_csv(payload)
+        if mode == "auto":
+            if not csv_classifier.is_safe_for_auto_route(cls):
+                raise ValueError(
+                    "auto mode could not classify the CSV with high "
+                    "confidence — pick a mode manually. Detection: "
+                    f"{cls.csv_type} (confidence={cls.confidence:.2f})"
+                )
+            recommended = cls.recommended_mode or "multi"
+            mode = _classifier_mode_to_run_mode(recommended)
+            # ticker-list inputs feed multi/single via the symbols
+            # extracted from the CSV — no csv_path is needed downstream.
+            if mode in ("multi", "single") and not tickers:
+                tickers = list(cls.symbols)
+                if mode == "single" and len(tickers) != 1:
+                    mode = "multi"
+        elif mode == "portfolio" and cls.ok and cls.recommended_mode in (
+            "retirement-funds",
+        ):
             mode = "retirement-funds"
         UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         safe_name = safe_upload_filename(original_name)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         csv_path = UPLOADS_DIR / f"{stamp}_{safe_name}"
         csv_path.write_bytes(payload)
+        # multi/single mode does not actually consume the CSV path;
+        # discard it so build_command does not try to forward it.
+        if mode in ("multi", "single"):
+            csv_path = None
 
     # Pass through options-mode extras (ignored by other modes).
     raw_strategies = form.get("strategies")
@@ -4391,6 +4508,30 @@ def build_job_from_form(form: dict) -> Job:
         csv_path=csv_path,
         deep_model=deep_model,
         quick_model=quick_model,
+    )
+
+
+_CLASSIFIER_TO_RUN_MODE: dict[str, str] = {
+    "retirement-funds": "retirement-funds",
+    "portfolio": "portfolio",
+    "options": "options",
+    "multi": "multi",
+    "single": "single",
+}
+
+
+def _classifier_mode_to_run_mode(name: str) -> str:
+    """Translate a classifier-recommended mode to a `_ALLOWED_MODES` value.
+
+    Anything we don't know how to auto-run (e.g. ``signals import``)
+    raises so the caller can fall back to manual selection.
+    """
+    name = (name or "").strip()
+    if name in _CLASSIFIER_TO_RUN_MODE:
+        return _CLASSIFIER_TO_RUN_MODE[name]
+    raise ValueError(
+        f"classifier recommended mode {name!r} which the web UI cannot "
+        "auto-run; please pick a mode manually"
     )
 
 

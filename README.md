@@ -62,6 +62,10 @@ python3 scaffold/run_one_go.py options          --ticker SPY     # read-only opt
 python3 scaffold/run_one_go.py retirement-funds --csv path/to/funds.csv
 python3 scaffold/run_one_go.py retirement                        # curated preset
 
+# 6b. CSV auto-detection (one upload, right mode picked for you)
+python3 scaffold/run_one_go.py csv inspect --csv path/to/anything.csv          # classify only
+python3 scaffold/run_one_go.py csv run     --csv path/to/anything.csv --auto   # classify + run
+
 # 7. report library — list / Excel export / clean
 python3 scaffold/run_one_go.py reports list
 python3 scaffold/run_one_go.py reports export --out reports.xlsx
@@ -70,6 +74,54 @@ python3 scaffold/run_one_go.py reports clean
 # 8. scaffold offline tests
 python3 scaffold/run_one_go.py test
 ```
+
+### CSV auto-detection
+
+The web UI and CLI share a single CSV classifier (`scaffold/csv_classifier.py`)
+that inspects an uploaded file and routes it to the right mode automatically.
+Supported shapes:
+
+| Detected shape                | Recommended mode    | Example columns                                                |
+|-------------------------------|---------------------|----------------------------------------------------------------|
+| Retirement mutual-fund roster | `retirement-funds`  | Tier, Symbol, Fund Name, Asset Class, 1Y/3Y/5Y/10Y returns     |
+| Brokerage / Fidelity positions| `portfolio`         | Symbol, Description, Quantity, Current Value, Cost Basis       |
+| Generic ticker list           | `multi` (or single) | Symbol (one column, with or without a header row)              |
+| Options watchlist             | `options`           | Symbol, Expiration, Strike, Call/Put                           |
+| Saved signal export           | `signals import`    | ticker, trade_date, signal, confidence, horizon                |
+| Unsupported / ambiguous       | none — manual pick  | (no Symbol column found, or markers conflict)                  |
+
+Behavior:
+
+- **Web UI**: Pick a CSV. The preview shows `Detected: Retirement mutual-fund
+  roster` (or whichever shape it is), the symbols extracted, any rows that
+  were excluded (cash, money-market funds, CUSIPs, "Pending Activity"), and a
+  one-click *"Use recommended mode"* button. Choose mode `auto` to let the
+  classifier decide on submit; if the user picks `portfolio` but the CSV is
+  actually a retirement roster, the classifier will still re-route to the
+  deterministic `retirement-funds` analyzer rather than running the stock
+  TradingAgents graph on a fund roster.
+- **CLI**: `python scaffold/run_one_go.py csv inspect --csv FILE` prints a
+  human summary; add `--json` for the full classifier dict. `csv run --csv
+  FILE --auto` will also run the recommended subcommand in-process. Below
+  the confidence threshold (`0.7`) the CLI refuses to auto-run and asks you
+  to pick a subcommand explicitly.
+
+Symbol normalization:
+
+- `BRKB`, `BRK B`, `BRK.B` → `BRK-B`
+- `ETH/USD`, `BTC/USD` → `ETH-USD` / `BTC-USD`
+- 9-digit CUSIPs (`037833100`) → excluded (not a tradeable Yahoo ticker)
+- Cash / money-market markers (`SPAXX**`, `FCASH`, `FDRXX`, …) → excluded
+- "Pending Activity", "Cash", subtotal rows → excluded
+
+Security:
+
+- 5 MB upload cap (matches `MAX_UPLOAD_BYTES` in the web UI).
+- Filenames sanitized, path-traversal-safe; uploads always land inside
+  `scaffold/uploads/<timestamp>_<safe-name>.csv`.
+- The classifier never logs cell values from the CSV — only column names,
+  symbol candidates, and exclusion reasons.
+- No `shell=True`, no order placement, no network calls in the classifier.
 
 ### Phase-3 institutional controls (read-only research toggles)
 
