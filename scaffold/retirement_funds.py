@@ -908,8 +908,26 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
 
 def render_json(result: AnalysisResult) -> str:
     """Render the result as a JSON document (stable, sorted keys)."""
+    # Phase 1: record provenance for the underlying CSV. Retirement
+    # rosters come from a user-supplied CSV; we don't know the vendor
+    # ``as_of`` so we leave timestamp=None (timestamp_status="unknown"
+    # rather than fabricated).
+    try:
+        from provenance import make_provenance  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from scaffold.provenance import make_provenance  # type: ignore[no-redef]
+    prov = make_provenance(
+        provider="local_csv",
+        requested_symbol=None,
+        actual_symbol=None,
+        timestamp=None,
+        notes=["Retirement-fund roster CSV — vendor as_of unknown."],
+    )
+
     payload: dict[str, Any] = {
         "schema": "retirement-fund-analyzer/v1",
+        "schema_version": "retirement-fund-analyzer/v1.1",
+        "provenance": prov.to_dict(),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": result.summary,
         "rows": [_row_to_dict(r) for r in result.rows],

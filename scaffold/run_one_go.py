@@ -217,9 +217,12 @@ def _trading_decision_block_from_args(args: argparse.Namespace) -> dict | None:
         ("max_risk_per_trade_pct", "max_risk_per_trade_pct"),
         ("min_reward_risk", "min_reward_risk"),
         ("follow_up_days", "follow_up_days"),
+        ("holdings_csv", "portfolio_holdings_csv"),
+        ("ticker_weight_cap_pct", "ticker_weight_cap_pct"),
+        ("sector_weight_cap_pct", "sector_weight_cap_pct"),
     ):
         v = getattr(args, flag, None)
-        if v is not None:
+        if v not in (None, ""):
             block[key] = v
     return block
 
@@ -271,6 +274,21 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
                    help=f"Min reward/risk ratio. Default {s.min_reward_risk}.")
     p.add_argument("--follow-up-days", type=int, default=s.follow_up_days,
                    help=f"Days until follow-up review. Default {s.follow_up_days}.")
+    # Phase 1: optional holdings CSV for portfolio-fit / concentration
+    # checks. The path is recorded into the trading_decision config
+    # block but redacted from any output artifact (research only;
+    # private holdings stay private).
+    p.add_argument("--holdings-csv", default="",
+                   help="Optional path to a holdings CSV (ticker,quantity,"
+                        "price,value,sector). Used for portfolio_fit and "
+                        "concentration checks. The path is never echoed "
+                        "into output JSON or the report library.")
+    p.add_argument("--ticker-weight-cap-pct", type=float, default=None,
+                   help="Per-ticker concentration cap (pct of portfolio). "
+                        "Default 5.0.")
+    p.add_argument("--sector-weight-cap-pct", type=float, default=None,
+                   help="Per-sector concentration cap (pct of portfolio). "
+                        "Default 25.0.")
     # English-only language guard. ``warn`` is the safe default — non-English
     # output is flagged in-line but the run still completes. ``translate``
     # routes Chinese passages through the configured Ollama model.

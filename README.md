@@ -105,6 +105,91 @@ See `tests/test_options_analyzer.py`,
 `tests/test_scaffold_report_cleaner.py` for the Phase-0 invariants
 exercised on every commit.
 
+## Phase 1 research-grade checks
+
+Phase 1 hardening (branch `phase1-research-hardening`) extends Phase 0
+with structured book-keeping so a reader can see *where every number
+came from*, *whether it is stale*, and *whether it should change a
+decision*. None of this adds execution or order placement — the
+codebase remains read-only research.
+
+- **Shared data provenance.** `scaffold/provenance.py` defines a
+  `DataProvenance` dataclass with `provider`, `requested_symbol`,
+  `actual_symbol`, `timestamp`, `timestamp_status`
+  (`fresh|recent|stale|unknown|future`), `fetched_at`, `error`, and
+  `fallback_reason`. **We never fabricate vendor timestamps.** When a
+  feed does not surface an `as_of`, `timestamp` is `None` and
+  `timestamp_status` is `unknown`. The trade plan, options analyzer,
+  and retirement-fund analyzer all attach a provenance block.
+- **Schema versions.** Each structured payload now declares
+  `schema_version`: `trading-decision/v2`, `options-analyzer/v1.1`,
+  `retirement-fund-analyzer/v1.1`, `data-provenance/v1`,
+  `portfolio-holdings/v1`, `event-calendar/v1`. Bump on incompatible
+  shape changes.
+- **Confidence decomposition.** The trade plan now exposes
+  `confidence_components` as a list of *structured* records — each
+  with `name`, `label`, `contribution` (signed integer), `max_weight`,
+  `status` (`ok|partial|missing|penalty|unknown`), and `reason`. The
+  required components are `signal_strength`, `structured_decision`,
+  `price_availability`, `risk_reward_validity`, `agent_agreement`,
+  `data_freshness`, `catalyst_uncertainty`, `portfolio_fit`. **No
+  text-length contribution.** The component weights are exposed on
+  `DecisionConfig` and surfaced in the Markdown card as a Confidence
+  Breakdown table.
+- **Portfolio holdings ingestion.** `scaffold/holdings.py` accepts an
+  optional CSV (`ticker,quantity,price,value,sector`) supplied via
+  `DecisionConfig.portfolio_holdings_csv` or the `--holdings-csv`
+  CLI flag. The decision layer computes per-ticker and per-sector
+  weights and reports `portfolio_fit.status` ∈
+  `{unknown, ok, concentration_risk, new_position}`. **No holdings
+  → status is `unknown`, never silently zero.** Per-ticker holdings
+  are *not* echoed into trade-plan JSON; only sector aggregates and a
+  redacted source label are. Loading a holdings CSV from inside the
+  repo's `scaffold/` tree is refused.
+- **Sector / position concentration.** Defaults: ticker cap 5%,
+  sector cap 25% — both configurable on `DecisionConfig`. Sector
+  data unavailable → check is skipped and noted; sector data present
+  → deterministic threshold compare flags concentration with explicit
+  reason strings.
+- **Event-calendar awareness.** `scaffold/event_calendar.py` accepts a
+  user-supplied events dict (`earnings_date`, `ex_dividend_date`,
+  long-form `events:`). Near-date events within `event_window_days`
+  trigger a full `catalyst_near_event_penalty`; calendar
+  *unavailable* (no provider, no payload) triggers a smaller
+  `catalyst_unavailable_penalty` so we don't pretend ignorance is
+  safety. **No events are fabricated** — bad dates record
+  `date_status="unknown"`.
+- **Typed Excel export.** `scaffold/report_library.py` now writes
+  `Trade date` as a `date` cell, `Created/Started/Ended (UTC)` as
+  `datetime`, `Confidence` / `Duration (s)` / `Total size (bytes)` as
+  numbers, paths as strings. New `Schema version` and
+  `Data provenance` columns; new `Provenance` worksheet for
+  pivot-friendly drift auditing.
+- **Markdown reporting.** The trade-plan card now renders a
+  Confidence Breakdown table, a Portfolio Fit block (status, sector,
+  weight, configured caps), an Event Calendar block (near-dated
+  events list with `date_status`), and a Data Provenance table.
+
+What is still **not** in scope (Phase 1 limitations):
+
+- No live event-calendar provider is bundled. Events are only
+  recognised when supplied via the `events` argument to
+  `build_trade_plan`.
+- No correlation-to-holdings calculation — that remains a future
+  Phase 2 / 3 concern (returns time-series + sector betas).
+- No price-feed `as_of` is fabricated. If your provider does not
+  surface a chain timestamp, the plan reports `unknown` rather than
+  inventing one.
+- Backtest support remains a stub.
+- No order placement. `no_orders_placed=True` is asserted in the
+  schema and the test suite enforces that order-placement APIs are
+  not imported by the decision layer or any Phase 1 module.
+
+The Phase-1 invariants are exercised by
+`tests/test_phase1_research_hardening.py` (33 tests covering
+provenance, holdings, event calendar, confidence decomposition, typed
+Excel export, and the no-live-trading guarantee).
+
 ## News
 - [2026-04] **TradingAgents v0.2.4** released with structured-output agents (Research Manager, Trader, Portfolio Manager), LangGraph checkpoint resume, persistent decision log, DeepSeek/Qwen/GLM/Azure provider support, Docker, and a Windows UTF-8 encoding fix. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 - [2026-03] **TradingAgents v0.2.3** released with multi-language support, GPT-5.4 family models, unified model catalog, backtesting date fidelity, and proxy support.

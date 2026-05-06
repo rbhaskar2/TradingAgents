@@ -219,6 +219,11 @@ class AnalysisResult:
     notes: list[str]
     strategies_run: list[str]
     data_ok: bool
+    # Phase 1 — provenance dict (DataProvenance.to_dict()). Empty
+    # default keeps the existing constructor calls compatible. The
+    # provenance is built lazily in ``analyze`` after we know the
+    # provider name and (optionally) the symbol it actually returned.
+    provenance: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1128,6 +1133,27 @@ def analyze(
 
     data_ok = bool(selected) and (bool(chain.calls) or bool(chain.puts))
 
+    # Phase 1: structured provenance. We don't fabricate a vendor
+    # ``as_of`` here — yfinance / Alpaca don't surface a chain-level
+    # timestamp, so we record ``timestamp=None`` and let the
+    # ``timestamp_status`` resolve to ``unknown``. The ``as_of`` field
+    # is the *requested* analysis date, not the vendor delivery time.
+    try:
+        from provenance import make_provenance  # type: ignore[import-not-found]
+    except ImportError:  # pragma: no cover
+        from scaffold.provenance import make_provenance  # type: ignore[no-redef]
+    prov = make_provenance(
+        provider=getattr(prov, "name", "unknown"),
+        requested_symbol=ticker,
+        actual_symbol=t,
+        timestamp=None,
+        error=None if data_ok else "no chain data returned",
+        notes=[
+            "Vendor chain-level as_of not surfaced by provider; "
+            "timestamp_status is intentionally 'unknown'.",
+        ],
+    )
+
     return AnalysisResult(
         ticker=t,
         as_of=as_of,
@@ -1148,6 +1174,7 @@ def analyze(
         notes=notes,
         strategies_run=strats,
         data_ok=data_ok,
+        provenance=prov.to_dict(),
     )
 
 
@@ -1580,7 +1607,12 @@ def render_json(result: AnalysisResult, *, beginner: bool = True) -> str:
         WHAT_NOT_TO_DO = []
 
     payload: dict[str, Any] = {
+        # Phase 1: bump schema and add a per-payload provenance block.
+        # Old key ``schema`` is kept for the existing report-library
+        # parser; new ``schema_version`` is the canonical Phase-1 name.
         "schema": "options-analyzer/v1",
+        "schema_version": "options-analyzer/v1.1",
+        "provenance": dict(getattr(result, "provenance", None) or {}),
         "generated_at": datetime.now(timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         ),
