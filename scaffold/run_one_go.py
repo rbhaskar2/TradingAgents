@@ -541,6 +541,38 @@ def cmd_options(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_keys(args: argparse.Namespace) -> int:
+    """API-key manager — set / unset / list / check.
+
+    All operations target the repo-local ``.env`` (override with
+    ``--env-file``); secrets never round-trip back to the terminal and
+    never touch the YAML settings file.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import keys_manager  # type: ignore[import-not-found]
+
+    env_path = Path(args.env_file).resolve() if args.env_file else None
+    sub = args.keys_command
+    if sub == "set":
+        return keys_manager.cli_set(args.provider, env_path=env_path)
+    if sub == "unset":
+        return keys_manager.cli_unset(args.provider, env_path=env_path)
+    if sub == "list":
+        return keys_manager.cli_list(
+            env_path=env_path,
+            show_redacted=getattr(args, "show_redacted", False),
+            as_json=getattr(args, "json", False),
+        )
+    if sub == "check":
+        return keys_manager.cli_check(
+            env_path=env_path, as_json=getattr(args, "json", False),
+        )
+    if sub == "path":
+        return keys_manager.cli_path(env_path=env_path)
+    print(f"[keys] unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     # Delegate to scaffold/preflight.py via its argv-style main() so
     # behaviour, exit codes, and JSON shape match the standalone CLI.
@@ -887,6 +919,56 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Pre-fill the trade-date field. "
                            "Default: today's local date.")
 
+    p_keys = sub.add_parser(
+        "keys",
+        help="Manage API keys in .env safely (set / unset / list / check).",
+    )
+    p_keys.add_argument(
+        "--env-file", default=None,
+        help="Path to the .env file. Default: <repo>/.env.",
+    )
+    keys_sub = p_keys.add_subparsers(dest="keys_command", required=True)
+
+    p_keys_set = keys_sub.add_parser(
+        "set", help="Prompt for a provider's keys and write them to .env.",
+    )
+    p_keys_set.add_argument(
+        "provider",
+        help="Provider name (e.g. alpaca, openai, anthropic). "
+             "Run `keys list` to see all valid names.",
+    )
+
+    p_keys_unset = keys_sub.add_parser(
+        "unset", help="Remove a provider's env vars from .env.",
+    )
+    p_keys_unset.add_argument("provider", help="Provider name.")
+
+    p_keys_list = keys_sub.add_parser(
+        "list", help="Show which providers have their keys configured.",
+    )
+    p_keys_list.add_argument(
+        "--show-redacted", action="store_true",
+        help="Display a redacted suffix (e.g. 'sk…1234') for set keys. "
+             "Off by default — even partial display is opt-in.",
+    )
+    p_keys_list.add_argument(
+        "--json", action="store_true",
+        help="Emit JSON instead of a human-readable table.",
+    )
+
+    p_keys_check = keys_sub.add_parser(
+        "check",
+        help="Exit non-zero when no provider is fully configured.",
+    )
+    p_keys_check.add_argument(
+        "--json", action="store_true",
+        help="Emit JSON instead of a human-readable summary.",
+    )
+
+    keys_sub.add_parser(
+        "path", help="Print the resolved .env file path and exit.",
+    )
+
     p_pre = sub.add_parser(
         "preflight",
         help="Pre-flight health check (deps, env, Ollama, yfinance, etc.).",
@@ -930,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
         "preflight": cmd_preflight,
         "ui": cmd_ui,
         "reports": cmd_reports,
+        "keys": cmd_keys,
     }
     handler = handlers.get(args.command)
     if handler is None:

@@ -321,6 +321,24 @@ def _validate_env_var_name(value: Any, *, label: str, allow_blank: bool = True) 
             return ""
         raise ValueError(f"{label} required")
     if not _ENV_VAR_RE.match(s):
+        # Friendly hint when the user pastes a raw secret into a
+        # variable-name field instead of putting the secret in .env via
+        # the keys manager. We deliberately do not echo the offending
+        # value — only its length — so the secret never lands in a log
+        # line or HTTP response body.
+        try:
+            from keys_manager import looks_like_secret  # type: ignore[import-not-found]
+            looks_secret = looks_like_secret(s)
+        except Exception:
+            looks_secret = False
+        if looks_secret:
+            raise ValueError(
+                f"{label} expects a *variable name* (e.g. ALPACA_API_KEY), "
+                "not the secret itself. Put the secret in .env via "
+                "`python scaffold/run_one_go.py keys set <provider>` and "
+                "enter only the variable name here. "
+                f"(received {len(s)} chars; not echoed)"
+            )
         raise ValueError(
             f"invalid {label}: {value!r} (expected an env var name like "
             "ALPACA_API_KEY — uppercase letters, digits, underscores)"

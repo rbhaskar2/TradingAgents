@@ -77,6 +77,7 @@ PREFLIGHT_PY = SCAFFOLD / "preflight.py"
 sys.path.insert(0, str(SCAFFOLD))
 from _defaults import default_ollama_model  # noqa: E402
 import settings as user_settings  # noqa: E402
+import keys_manager  # noqa: E402
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — positions CSVs are small.
@@ -2665,6 +2666,18 @@ SETTINGS_HTML = """<!doctype html>
         <input type=\"number\" step=\"1\" min=\"1\" max=\"365\" name=\"follow_up_days\" id=\"follow_up_days\">
       </label>
     </div>
+    <h2 style=\"margin-top:24px\">API keys</h2>
+    <p class=\"hint\">
+      Keys live in <code>.env</code> at the repo root, never in the
+      settings file. This panel shows whether each provider's keys are
+      <strong>present</strong> or <strong>missing</strong> — values are
+      never displayed. Prefer the CLI for routine changes:
+      <code>python scaffold/run_one_go.py keys set &lt;provider&gt;</code>.
+      You can also update them here; the secret stays on the loopback
+      socket and is written straight to <code>.env</code>.
+    </p>
+    <div id=\"apiKeysPanel\" class=\"hint\">loading…</div>
+    <p id=\"apiKeysError\" class=\"error\" hidden></p>
     <h2 style=\"margin-top:24px\">Data sources</h2>
     <p class=\"hint\">
       Configure which market-data providers the scaffold uses, and in
@@ -2873,6 +2886,172 @@ document.getElementById('addDataSourceBtn').addEventListener('click', () => {
     api_key_env_var: '', api_secret_env_var: '',
   }, idx));
 });
+
+// ----- API key management ---------------------------------------------------
+//
+// All requests stay on the loopback socket. The GET endpoint never
+// returns secret values; the POST endpoints require an explicit
+// confirm:true and never round-trip the value back. We deliberately
+// avoid storing the typed secret in the JS heap longer than necessary
+// (clear the input + form state immediately after submit), and never
+// log the secret to the console.
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+async function loadApiKeys() {
+  const panel = document.getElementById('apiKeysPanel');
+  const err = document.getElementById('apiKeysError');
+  err.hidden = true; err.textContent = '';
+  try {
+    const r = await fetch('/api/keys');
+    if (!r.ok) throw new Error('GET /api/keys failed: ' + r.status);
+    const data = await r.json();
+    renderApiKeys(panel, data);
+  } catch (exc) {
+    err.hidden = false; err.textContent = String(exc.message || exc);
+    panel.innerHTML = '';
+  }
+}
+
+function renderApiKeys(panel, data) {
+  const exists = data.env_file_exists;
+  const head = document.createElement('p');
+  head.className = 'hint';
+  head.innerHTML = '.env file: <code>' + escapeHtml(data.env_file) + '</code>'
+    + (exists ? '' : ' <em>(not found — will be created on save)</em>');
+  panel.innerHTML = '';
+  panel.appendChild(head);
+  const grid = document.createElement('div');
+  grid.style.cssText = 'display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));';
+  for (const prov of (data.providers || [])) {
+    grid.appendChild(providerCard(prov));
+  }
+  panel.appendChild(grid);
+}
+
+function providerCard(prov) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.style.cssText = 'padding:12px;border:1px solid var(--border,#444);border-radius:6px;';
+  const status = prov.ready
+    ? '<span style=\"color:#4caf50;font-weight:600\">✓ ready</span>'
+    : '<span style=\"color:#e57373;font-weight:600\">✗ missing</span>';
+  const keysList = (prov.keys || []).map((k) => (
+    '<li>' + escapeHtml(k.name) + ' — '
+    + (k.present
+        ? '<span style=\"color:#4caf50\">set</span>'
+          + (k.source ? ' <span class=\"hint\">(' + escapeHtml(k.source) + ')</span>' : '')
+        : '<span style=\"color:#e57373\">missing</span>')
+    + '</li>'
+  )).join('');
+  let docs = '';
+  if (prov.docs_url) {
+    docs = '<p class=\"hint\"><a href=\"' + escapeHtml(prov.docs_url)
+      + '\" target=\"_blank\" rel=\"noopener\">' + escapeHtml(prov.docs_url) + '</a></p>';
+  }
+  let notes = '';
+  if (prov.notes) notes = '<p class=\"hint\">' + escapeHtml(prov.notes) + '</p>';
+  card.innerHTML = (
+    '<h3 style=\"margin:0 0 4px\">' + escapeHtml(prov.label || prov.name) + ' ' + status + '</h3>' +
+    '<p class=\"hint\" style=\"margin:0 0 6px\">provider id: <code>' + escapeHtml(prov.name) + '</code></p>' +
+    '<ul style=\"margin:4px 0 8px;padding-left:18px\">' + keysList + '</ul>' +
+    notes + docs +
+    '<form data-provider=\"' + escapeHtml(prov.name) + '\" autocomplete=\"off\">' +
+    (prov.keys || []).map((k) => (
+      '<label style=\"display:flex;flex-direction:column;font-size:.8em;margin:4px 0\">' +
+      escapeHtml(k.name) +
+      '<input type=\"password\" data-var=\"' + escapeHtml(k.name)
+        + '\" autocomplete=\"new-password\" placeholder=\"' +
+        (k.present ? 'leave blank to keep current value' : 'paste secret here') +
+        '\">' +
+      '</label>'
+    )).join('') +
+    '<div class=\"row\" style=\"gap:6px;margin-top:6px\">' +
+    '<button type=\"submit\" class=\"primary\">Save</button>' +
+    (prov.keys && prov.keys.some((k) => k.present)
+      ? '<button type=\"button\" class=\"link\" data-action=\"unset\">Remove from .env</button>' : '') +
+    '<span class=\"hint\" data-status></span>' +
+    '</div>' +
+    '<p class=\"hint\" style=\"margin:6px 0 0\">Secret stays on the loopback socket; never echoed back, never stored in settings.</p>' +
+    '</form>'
+  );
+  const form = card.querySelector('form');
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    submitProviderForm(prov.name, form);
+  });
+  const unsetBtn = card.querySelector('button[data-action=\"unset\"]');
+  if (unsetBtn) {
+    unsetBtn.addEventListener('click', () => unsetProvider(prov.name));
+  }
+  return card;
+}
+
+async function submitProviderForm(provider, form) {
+  const status = form.querySelector('[data-status]');
+  const errBox = document.getElementById('apiKeysError');
+  errBox.hidden = true; errBox.textContent = '';
+  status.textContent = 'saving…';
+  const values = {};
+  let any = false;
+  form.querySelectorAll('input[data-var]').forEach((inp) => {
+    const v = inp.value || '';
+    if (v) { values[inp.dataset.var] = v; any = true; }
+  });
+  if (!any) {
+    status.textContent = 'no values entered';
+    return;
+  }
+  if (!confirm('Write these values to .env? They will not be displayed again.')) {
+    status.textContent = 'cancelled';
+    return;
+  }
+  try {
+    const r = await fetch('/api/keys/set', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({provider: provider, values: values, confirm: true}),
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      status.textContent = '';
+      errBox.hidden = false; errBox.textContent = data.error || 'save failed';
+      return;
+    }
+    // Wipe values from DOM immediately so they cannot be inspected.
+    form.querySelectorAll('input[data-var]').forEach((inp) => { inp.value = ''; });
+    status.textContent = 'saved (' + (data.updated || []).join(', ') + ')';
+    setTimeout(() => { status.textContent = ''; loadApiKeys(); }, 800);
+  } catch (exc) {
+    status.textContent = '';
+    errBox.hidden = false; errBox.textContent = String(exc.message || exc);
+  }
+}
+
+async function unsetProvider(provider) {
+  const errBox = document.getElementById('apiKeysError');
+  errBox.hidden = true; errBox.textContent = '';
+  if (!confirm('Remove ' + provider + ' keys from .env? You can re-enter them later.')) return;
+  try {
+    const r = await fetch('/api/keys/unset', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({provider: provider, confirm: true}),
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      errBox.hidden = false; errBox.textContent = data.error || 'unset failed';
+      return;
+    }
+    loadApiKeys();
+  } catch (exc) {
+    errBox.hidden = false; errBox.textContent = String(exc.message || exc);
+  }
+}
+loadApiKeys();
 loadSettings();
 </script>
 </body>
@@ -3188,6 +3367,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
                                 {"error": str(exc)})
             return
+        if path == "/api/keys":
+            # Status-only API: per-provider presence summary. Never
+            # returns secret material; the only "value-like" field
+            # is a boolean ``present`` per env var.
+            rows = keys_manager.provider_status()
+            self._send_json(HTTPStatus.OK, {
+                "env_file": str(keys_manager.DEFAULT_ENV_FILE),
+                "env_file_exists": keys_manager.DEFAULT_ENV_FILE.exists(),
+                "providers": [r.to_dict() for r in rows],
+            })
+            return
         if path == "/api/settings":
             saved = user_settings.load_settings()
             self._send_json(HTTPStatus.OK, {
@@ -3379,6 +3569,85 @@ class _Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "settings": fallback.to_dict(),
                 "path": str(user_settings.settings_path()),
+            })
+            return
+
+        # API keys: set / unset. Loopback-only; the secret value never
+        # round-trips back to the response body. Both endpoints require
+        # ``confirm: true`` so an accidental form submit (or browser
+        # autofill) cannot silently overwrite a live .env file.
+        if path == "/api/keys/set":
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            if not payload.get("confirm"):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "confirm:true required"})
+                return
+            provider = str(payload.get("provider") or "").strip()
+            try:
+                prov = keys_manager.get_provider(provider)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            raw_values = payload.get("values") or {}
+            if not isinstance(raw_values, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "values must be an object"})
+                return
+            updated: list[str] = []
+            try:
+                for var in prov.env_vars:
+                    val = raw_values.get(var)
+                    if val is None:
+                        continue
+                    if not isinstance(val, str):
+                        raise ValueError(f"{var} must be a string")
+                    val = val.strip()
+                    if not val:
+                        # Empty input means "leave previous value alone";
+                        # users delete a key via /api/keys/unset.
+                        continue
+                    keys_manager.set_key(var, val)
+                    updated.append(var)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            # Status-only response: redacted lengths so the UI can show
+            # "saved" without the secret round-tripping.
+            rows = keys_manager.provider_status()
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "provider": prov.name,
+                "updated": updated,
+                "providers": [r.to_dict() for r in rows],
+            })
+            return
+
+        if path == "/api/keys/unset":
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            if not payload.get("confirm"):
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "confirm:true required"})
+                return
+            provider = str(payload.get("provider") or "").strip()
+            try:
+                prov = keys_manager.get_provider(provider)
+            except KeyError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            removed: list[str] = []
+            for var in prov.env_vars:
+                if keys_manager.unset_key(var):
+                    removed.append(var)
+            rows = keys_manager.provider_status()
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "provider": prov.name,
+                "removed": removed,
+                "providers": [r.to_dict() for r in rows],
             })
             return
 
