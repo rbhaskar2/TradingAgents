@@ -95,6 +95,33 @@ UNSUPPORTED_CSV = b"""Date,Account,Note
 """
 
 
+# Morningstar / Fidelity-style fund-search export. The ticker lives in
+# trailing parentheses inside the "Symbol and name" cell; expense ratio
+# is split into "Net †" + "Gross ‡". Categories use the Morningstar
+# label "Morningstar Category", returns columns are the short "1 Yr" /
+# "3 Yr" / "5 Yr" / "10 Yr" / "Life of Fund" form.
+SYMBOL_AND_NAME_CSV = (
+    "Action,Symbol and name,Asset Class,Morningstar Category,"
+    "YTD # (Daily),1 Yr,3 Yr,5 Yr,10 Yr,Life of Fund,Net †,"
+    "Gross ‡,Overall\n"
+    ",Vanguard Institutional Index Fund Institutional Plus Shares (VIIIX),"
+    "Stock,Large Blend,12.34,15.20,9.87,14.10,12.50,10.20,0.02,0.02,5\n"
+    ",JPMorgan U.S. Equity Fund Class R6 (JUEMX),"
+    "Stock,Large Blend,11.10,14.20,8.50,13.20,11.80,9.10,0.44,0.44,4\n"
+    ",Vanguard Target Retirement 2050 Fund (VFIFX),"
+    "Asset Allocation,Target-Date 2050,8.30,11.40,6.50,9.80,8.50,7.80,"
+    "0.08,0.08,4\n"
+).encode("utf-8")
+
+
+# Same shape but with leading junk lines: a "Plan Name:" header, a blank
+# line, and a "Date Downloaded" stamp before the real header row.
+SYMBOL_AND_NAME_WITH_PREAMBLE_CSV = (
+    "Plan Name: Acme 401k\n\nDate Downloaded: 2026-04-01\n"
+    + SYMBOL_AND_NAME_CSV.decode("utf-8")
+).encode("utf-8")
+
+
 # ---------------------------------------------------------------------------
 # Format detection
 # ---------------------------------------------------------------------------
@@ -166,6 +193,69 @@ def test_classify_ambiguous_csv():
     assert not r.ok
     assert r.csv_type == "ambiguous"
     assert r.recommended_mode is None
+
+
+def test_classify_symbol_and_name_morningstar_export():
+    """Morningstar / Fidelity-style 'Symbol and name (TICKER)' fund export
+    is classified as a retirement-fund roster, not ambiguous."""
+    r = csv_classifier.classify_csv(SYMBOL_AND_NAME_CSV)
+    assert r.ok, f"expected ok=True, got error={r.error!r}"
+    assert r.csv_type == "retirement_funds"
+    assert r.recommended_mode == "retirement-funds"
+    assert r.confidence >= 0.7
+    # Symbol column is the combined "Symbol and name" header, ticker is
+    # extracted from the trailing parenthetical.
+    assert r.symbol_column == "Symbol and name"
+    assert "VIIIX" in r.symbols
+    assert "JUEMX" in r.symbols
+    assert "VFIFX" in r.symbols
+    assert csv_classifier.is_safe_for_auto_route(r)
+
+
+def test_classify_symbol_and_name_with_preamble():
+    """Leading 'Plan Name:' / blank / 'Date Downloaded' lines must not
+    block detection — the header-row scanner skips past them."""
+    r = csv_classifier.classify_csv(SYMBOL_AND_NAME_WITH_PREAMBLE_CSV)
+    assert r.ok
+    assert r.csv_type == "retirement_funds"
+    assert "VIIIX" in r.symbols
+    assert "JUEMX" in r.symbols
+
+
+def test_classify_symbol_and_name_extracts_dotted_tickers():
+    """Tickers like BRK.B inside the parenthetical survive normalization."""
+    csv = (
+        "Symbol and name,Asset Class,Morningstar Category,1 Yr,3 Yr,"
+        "5 Yr,10 Yr,Life of Fund,Net,Gross\n"
+        "Berkshire Hathaway B Class Test Fund (BRK.B),Stock,Large Value,"
+        "10.0,9.0,8.0,7.0,6.0,0.05,0.05\n"
+    ).encode("utf-8")
+    r = csv_classifier.classify_csv(csv)
+    assert r.ok
+    assert r.csv_type == "retirement_funds"
+    assert "BRK-B" in r.symbols  # normalized to Yahoo-style
+
+
+def test_extract_ticker_from_name_cell():
+    extract = csv_classifier.extract_ticker_from_name_cell
+    assert extract("Vanguard Institutional Index Fund (VIIIX)") == (
+        "VIIIX",
+        "Vanguard Institutional Index Fund",
+    )
+    assert extract("JPMorgan U.S. Equity Fund Class R6 (JUEMX)") == (
+        "JUEMX",
+        "JPMorgan U.S. Equity Fund Class R6",
+    )
+    # No parenthetical -> ticker is None, name is the original string.
+    t, n = extract("Vanguard Total Stock Market")
+    assert t is None
+    assert n == "Vanguard Total Stock Market"
+    # Empty string.
+    assert extract("") == (None, "")
+    # Trailing parenthetical that isn't a ticker shape -> rejected.
+    t, n = extract("Some Fund (long descriptive parenthetical text here)")
+    assert t is None
+    assert n == "Some Fund (long descriptive parenthetical text here)"
 
 
 def test_classify_unsupported_csv():
@@ -409,3 +499,37 @@ def test_cli_csv_inspect_unsupported(tmp_path, capsys):
     # Non-zero exit when unsupported.
     assert rc != 0
     assert "csv_type" in out
+
+
+def test_cli_csv_inspect_symbol_and_name(tmp_path, capsys):
+    """`csv inspect --json` on a Morningstar-style 'Symbol and name' CSV
+    returns ok=True and recommends the retirement-funds mode."""
+    csv_path = tmp_path / "fund_export.csv"
+    csv_path.write_bytes(SYMBOL_AND_NAME_CSV)
+    sys.path.insert(0, str(SCAFFOLD))
+    import run_one_go  # noqa: F401
+    rc = run_one_go.main(["csv", "inspect", "--csv", str(csv_path), "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0, f"expected ok=True, got rc={rc}, out={out!r}"
+    payload = json.loads(out)
+    assert payload["ok"] is True
+    assert payload["csv_type"] == "retirement_funds"
+    assert payload["recommended_mode"] == "retirement-funds"
+    assert "VIIIX" in payload["symbols"]
+    assert "JUEMX" in payload["symbols"]
+    assert "VFIFX" in payload["symbols"]
+
+
+def test_build_job_auto_routes_symbol_and_name_to_retirement(tmp_path, monkeypatch):
+    """Auto-mode upload of the Morningstar 'Symbol and name' export
+    routes to the retirement-funds analyzer."""
+    monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+    form = {
+        "mode": "auto",
+        "tickers": "",
+        "csv": ("morningstar_export.csv", SYMBOL_AND_NAME_CSV),
+        "trade_date": "2026-04-01",
+    }
+    job = web_app.build_job_from_form(form)
+    assert job.mode == "retirement-funds"
+    assert "retirement-funds" in job.cmd

@@ -449,3 +449,119 @@ def test_maybe_render_docx_invokes_pandoc(tmp_path, monkeypatch):
     # No shell=True allowed for security.
     # (fake_call verifies the call was made; the production call uses
     # shell=False explicitly.)
+
+
+# ---------------------------------------------------------------------------
+# Morningstar / Fidelity-style "Symbol and name (TICKER)" fund export
+# ---------------------------------------------------------------------------
+
+
+SYMBOL_AND_NAME_CSV = (
+    "Action,Symbol and name,Asset Class,Morningstar Category,"
+    "YTD # (Daily),1 Yr,3 Yr,5 Yr,10 Yr,Life of Fund,Net †,"
+    "Gross ‡,Overall\n"
+    ",Vanguard Institutional Index Fund Institutional Plus Shares (VIIIX),"
+    "Stock,Large Blend,12.34,15.20,9.87,14.10,12.50,10.20,0.02,0.02,5\n"
+    ",JPMorgan U.S. Equity Fund Class R6 (JUEMX),"
+    "Stock,Large Blend,11.10,14.20,8.50,13.20,11.80,9.10,0.44,0.44,4\n"
+    ",Vanguard Target Retirement 2050 Fund (VFIFX),"
+    "Asset Allocation,Target-Date 2050,8.30,11.40,6.50,9.80,8.50,7.80,"
+    "0.08,0.08,4\n"
+).encode("utf-8")
+
+
+SYMBOL_AND_NAME_WITH_PREAMBLE_CSV = (
+    "Plan Name: Acme 401k\n\nDate Downloaded: 2026-04-01\n"
+    + SYMBOL_AND_NAME_CSV.decode("utf-8")
+).encode("utf-8")
+
+
+@pytest.mark.unit
+class TestSymbolAndNameExport:
+    def test_detect_symbol_and_name(self):
+        assert rf.detect_retirement_csv(SYMBOL_AND_NAME_CSV) is True
+
+    def test_detect_with_preamble(self):
+        assert rf.detect_retirement_csv(SYMBOL_AND_NAME_WITH_PREAMBLE_CSV) is True
+
+    def test_parse_extracts_ticker_from_parenthetical(self):
+        rows, meta = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        assert {r.symbol for r in rows} == {"VIIIX", "JUEMX", "VFIFX"}
+        # Fund name has trailing parenthetical ticker stripped.
+        viiix = next(r for r in rows if r.symbol == "VIIIX")
+        assert "(VIIIX)" not in viiix.name
+        assert "Vanguard" in viiix.name
+        # Column map points at the combined header for symbol_and_name
+        # but does NOT alias plain "symbol"/"name" to it.
+        assert meta["column_map"].get("symbol_and_name") == "Symbol and name"
+        assert "symbol" not in meta["column_map"]
+
+    def test_parse_morningstar_category(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        viiix = next(r for r in rows if r.symbol == "VIIIX")
+        assert viiix.category == "Large Blend"
+        assert viiix.asset_class == "Stock"
+
+    def test_parse_morningstar_returns(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        viiix = next(r for r in rows if r.symbol == "VIIIX")
+        assert viiix.ret_ytd == pytest.approx(12.34)
+        assert viiix.ret_1y == pytest.approx(15.20)
+        assert viiix.ret_3y == pytest.approx(9.87)
+        assert viiix.ret_5y == pytest.approx(14.10)
+        assert viiix.ret_10y == pytest.approx(12.50)
+        assert viiix.ret_lof == pytest.approx(10.20)
+
+    def test_parse_expense_ratios(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        viiix = next(r for r in rows if r.symbol == "VIIIX")
+        assert viiix.expense_net == pytest.approx(0.02)
+        assert viiix.expense_gross == pytest.approx(0.02)
+        juemx = next(r for r in rows if r.symbol == "JUEMX")
+        assert juemx.expense_net == pytest.approx(0.44)
+
+    def test_parse_overall_rating(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        viiix = next(r for r in rows if r.symbol == "VIIIX")
+        assert viiix.rating_overall == "5"
+
+    def test_parse_target_date_detection(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        vfifx = next(r for r in rows if r.symbol == "VFIFX")
+        assert vfifx.is_target_date is True
+        assert vfifx.target_year == 2050
+
+    def test_parse_with_preamble_lines(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_WITH_PREAMBLE_CSV)
+        assert {r.symbol for r in rows} == {"VIIIX", "JUEMX", "VFIFX"}
+
+    def test_render_markdown_includes_fees_section(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        result = rf.analyze(rows)
+        md = rf.render_markdown(result)
+        # Fees section should now show actual values rather than the
+        # "data unavailable" placeholder.
+        assert "## Fees Analyst" in md
+        assert "data unavailable" not in md.split("## Fees Analyst", 1)[1].split("##", 1)[0]
+        assert "Net Expense" in md
+        # Net expense ratios from the CSV (formatted with sign).
+        assert "+0.02%" in md
+        assert "+0.44%" in md
+
+    def test_render_markdown_summary_counts(self):
+        rows, _ = rf.parse_retirement_csv(SYMBOL_AND_NAME_CSV)
+        result = rf.analyze(rows)
+        assert result.summary["fund_count"] == 3
+        # VFIFX is target-date.
+        assert result.summary["target_date_count"] == 1
+
+    def test_extract_ticker_helper(self):
+        t, n = rf._extract_ticker_from_name_cell(
+            "Vanguard Institutional Index Fund Institutional Plus Shares (VIIIX)"
+        )
+        assert t == "VIIIX"
+        assert n == "Vanguard Institutional Index Fund Institutional Plus Shares"
+        assert rf._extract_ticker_from_name_cell("")[0] == ""
+        # Ticker shape filter: free-form trailing parens are not tickers.
+        t, _ = rf._extract_ticker_from_name_cell("Some Fund (no comma here)")
+        assert t == ""

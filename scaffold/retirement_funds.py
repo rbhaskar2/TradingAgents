@@ -53,28 +53,46 @@ from typing import Any, Iterable
 # Symbol, an Asset Class / Category column, and at least one returns
 # column. Order is permissive — we map by header name.
 REQUIRED_HEADER_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("symbol", "ticker", "fund symbol"),
-    ("asset class", "category"),
-    ("1 year", "3 year", "5 year", "10 year", "lof", "year/lof"),
+    ("symbol", "ticker", "fund symbol", "symbol and name", "symbol / name"),
+    ("asset class", "category", "morningstar category"),
+    (
+        "1 year", "3 year", "5 year", "10 year", "lof", "year/lof",
+        "1 yr", "3 yr", "5 yr", "10 yr", "life of fund",
+    ),
 )
 
 # Canonical column keys -> list of header substrings (lower-cased). The
-# first match wins; we tolerate Fidelity/Schwab/Vanguard variants.
+# first match wins; we tolerate Fidelity/Schwab/Vanguard/Morningstar
+# variants. The Morningstar export uses ``Symbol and name`` (combined
+# fund name + parenthetical ticker), ``Morningstar Category``, ``1 Yr``
+# / ``3 Yr`` / ``5 Yr`` / ``10 Yr`` / ``Life of Fund``, and ``Net`` /
+# ``Gross`` expense-ratio columns (sometimes annotated with †/‡).
 COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "tier": ("tier",),
     "symbol": ("symbol", "ticker", "fund symbol"),
-    "name": ("fund name", "name"),
+    # ``symbol_and_name`` is intentionally a separate canonical key so
+    # the parser can run an extraction step on it before populating
+    # ``symbol`` and ``name``.
+    "symbol_and_name": (
+        "symbol and name", "symbol / name", "symbol/name", "name and symbol",
+    ),
+    "name": ("fund name", "investment name", "investment option", "name"),
     "inception": ("inception date", "inception"),
     "asset_class": ("asset class",),
-    "category": ("category",),
+    "category": ("morningstar category", "category"),
     "owned": ("currently owned", "owned"),
-    "ret_1y": ("1 year %", "1 year", "1y", "1-year"),
-    "ret_3y": ("3 year %", "3 year", "3y", "3-year"),
-    "ret_5y": ("5 year %", "5 year", "5y", "5-year"),
+    "ret_ytd": ("ytd",),
+    "ret_1y": ("1 year %", "1 year", "1 yr", "1y", "1-year"),
+    "ret_3y": ("3 year %", "3 year", "3 yr", "3y", "3-year"),
+    "ret_5y": ("5 year %", "5 year", "5 yr", "5y", "5-year"),
     "ret_10y": (
-        "10 year/lof %", "10 year/lof", "10 year", "10y/lof", "10y", "10-year",
-        "lof %", "lof",
+        "10 year/lof %", "10 year/lof", "10 year", "10 yr",
+        "10y/lof", "10y", "10-year",
     ),
+    "ret_lof": ("life of fund", "lof %", "lof", "year/lof"),
+    "expense_net": ("net expense", "net †", "net"),
+    "expense_gross": ("gross expense", "gross ‡", "gross"),
+    "rating_overall": ("overall", "morningstar rating", "rating"),
     "as_of": ("returns as of", "as of"),
 }
 
@@ -101,11 +119,16 @@ def _detect_header_row(text: str) -> int:
     for i, line in enumerate(lines):
         low = line.lower()
         # Need the symbol token AND a returns/category token to count.
-        has_sym = any(s in low for s in ("symbol", "ticker", "fund symbol"))
+        has_sym = any(
+            s in low
+            for s in ("symbol", "ticker", "fund symbol", "symbol and name",
+                      "symbol / name")
+        )
         has_ret = any(
             s in low
             for s in ("year", "1y", "3y", "5y", "10y", "lof", "category",
-                      "asset class")
+                      "asset class", "1 yr", "3 yr", "5 yr", "10 yr",
+                      "life of fund", "morningstar")
         )
         if has_sym and has_ret:
             return i
@@ -145,14 +168,36 @@ def detect_retirement_csv(payload: bytes | str) -> bool:
     return True
 
 
+_SYMBOL_NAME_HEADER_TOKENS = (
+    "symbol and name", "symbol / name", "symbol/name", "name and symbol",
+)
+
+
 def _map_columns(header: list[str]) -> dict[str, str]:
-    """Map canonical key -> actual header name, using COLUMN_ALIASES."""
+    """Map canonical key -> actual header name, using COLUMN_ALIASES.
+
+    The combined ``Symbol and name`` header is special-cased: when the
+    only column that matches the ``symbol`` or ``name`` alias is in
+    fact the combined column, we do *not* map ``symbol`` / ``name`` to
+    it. Those values are reconstructed by ``parse_retirement_csv`` via
+    the parenthetical-extraction step on ``symbol_and_name``.
+    """
     out: dict[str, str] = {}
     lower = {h.strip().lower(): h for h in header if h and h.strip()}
+
+    def _is_combined(hl: str) -> bool:
+        return any(t in hl for t in _SYMBOL_NAME_HEADER_TOKENS)
+
     for key, aliases in COLUMN_ALIASES.items():
         for alias in aliases:
             for hl, orig in lower.items():
                 if alias == hl or alias in hl:
+                    # ``symbol`` and ``name`` must not be silently
+                    # routed to a combined "Symbol and name" cell; the
+                    # extraction step in ``parse_retirement_csv`` is
+                    # responsible for splitting that.
+                    if key in ("symbol", "name") and _is_combined(hl):
+                        continue
                     out[key] = orig
                     break
             if key in out:
@@ -178,6 +223,11 @@ class FundRow:
     ret_3y: float | None = None
     ret_5y: float | None = None
     ret_10y: float | None = None
+    ret_lof: float | None = None
+    ret_ytd: float | None = None
+    expense_net: float | None = None
+    expense_gross: float | None = None
+    rating_overall: str = ""
     as_of: str = ""
     is_target_date: bool = False
     target_year: int | None = None
@@ -309,7 +359,10 @@ def parse_retirement_csv(payload: bytes | str) -> tuple[list[FundRow], dict]:
         return [], meta
     cmap = _map_columns(fieldnames)
     meta["column_map"] = cmap
-    if "symbol" not in cmap:
+    # The symbol may live in a dedicated ``Symbol`` column OR in a
+    # combined ``Symbol and name`` column where the ticker sits in
+    # trailing parentheses. Either is fine.
+    if "symbol" not in cmap and "symbol_and_name" not in cmap:
         meta["warnings"].append("no symbol/ticker column")
         return [], meta
 
@@ -335,16 +388,29 @@ def parse_retirement_csv(payload: bytes | str) -> tuple[list[FundRow], dict]:
                 break
         if not non_blank:
             continue
+        # Symbol can come from a dedicated ``Symbol`` column or be
+        # extracted from a combined ``Symbol and name`` cell (Morningstar
+        # / Fidelity-style fund-search exports).
+        symbol = ""
+        name_from_combined = ""
         sym_cell = _cell(raw, cmap.get("symbol", "")).strip().rstrip("*").strip()
-        if not sym_cell:
+        if sym_cell and _TICKER_RE.match(sym_cell):
+            symbol = sym_cell.upper()
+        elif "symbol_and_name" in cmap:
+            combined = _cell(raw, cmap["symbol_and_name"]).strip()
+            ticker, name_from_combined = _extract_ticker_from_name_cell(combined)
+            if ticker:
+                symbol = ticker
+        if not symbol:
             continue
-        if not _TICKER_RE.match(sym_cell):
-            continue
-        symbol = sym_cell.upper()
         if symbol in seen:
             continue
         seen.add(symbol)
+        # Prefer an explicit Name column; fall back to the leading text
+        # of the combined "Symbol and name" cell.
         name = _cell(raw, cmap.get("name", "")).strip()
+        if not name and name_from_combined:
+            name = name_from_combined
         asset_class = _cell(raw, cmap.get("asset_class", "")).strip()
         category = _cell(raw, cmap.get("category", "")).strip()
         tier = _cell(raw, cmap.get("tier", "")).strip()
@@ -354,6 +420,18 @@ def parse_retirement_csv(payload: bytes | str) -> tuple[list[FundRow], dict]:
         ret_3y = _parse_pct(_cell(raw, cmap.get("ret_3y", "")))
         ret_5y = _parse_pct(_cell(raw, cmap.get("ret_5y", "")))
         ret_10y = _parse_pct(_cell(raw, cmap.get("ret_10y", "")))
+        ret_lof = _parse_pct(_cell(raw, cmap.get("ret_lof", "")))
+        ret_ytd = _parse_pct(_cell(raw, cmap.get("ret_ytd", "")))
+        # Morningstar exports often present 10Y and Life of Fund as
+        # separate columns; ``ret_10y`` slot consumes 10Y if present and
+        # falls back to LOF, mirroring the Fidelity ``10 Year/LOF``
+        # column semantics. ``ret_lof`` keeps the raw value separately
+        # so the renderer can show it explicitly.
+        if ret_10y is None and ret_lof is not None:
+            ret_10y = ret_lof
+        expense_net = _parse_pct(_cell(raw, cmap.get("expense_net", "")))
+        expense_gross = _parse_pct(_cell(raw, cmap.get("expense_gross", "")))
+        rating_overall = _cell(raw, cmap.get("rating_overall", "")).strip()
         as_of = _cell(raw, cmap.get("as_of", "")).strip()
         is_td = _is_target_date(name, category)
         is_mm = _is_money_market(name, category, asset_class)
@@ -370,6 +448,11 @@ def parse_retirement_csv(payload: bytes | str) -> tuple[list[FundRow], dict]:
             ret_3y=ret_3y,
             ret_5y=ret_5y,
             ret_10y=ret_10y,
+            ret_lof=ret_lof,
+            ret_ytd=ret_ytd,
+            expense_net=expense_net,
+            expense_gross=expense_gross,
+            rating_overall=rating_overall,
             as_of=as_of,
             is_target_date=is_td,
             target_year=target_year,
@@ -381,6 +464,28 @@ def parse_retirement_csv(payload: bytes | str) -> tuple[list[FundRow], dict]:
             },
         ))
     return rows, meta
+
+
+def _extract_ticker_from_name_cell(raw: str) -> tuple[str, str]:
+    """Pull the ticker out of a ``Fund Name (TICKER)`` cell.
+
+    Returns ``(ticker_upper, name_without_ticker)``. ``ticker`` is the
+    empty string if no parenthetical ticker is present or the candidate
+    fails the ``_TICKER_RE`` shape check. ``name`` is the leading text
+    with the trailing parenthetical and any trailing dash/whitespace
+    stripped.
+    """
+    if not raw:
+        return "", ""
+    s = raw.strip()
+    m = re.search(r"\(([A-Za-z0-9.\-\^]{1,32})\)\s*$", s)
+    if not m:
+        return "", s
+    candidate = m.group(1).strip().rstrip("*")
+    if not candidate or not _TICKER_RE.match(candidate):
+        return "", s
+    name = s[: m.start()].rstrip(" -–—\t").rstrip()
+    return candidate.upper(), name
 
 
 # ---------------------------------------------------------------------------
@@ -568,10 +673,20 @@ def analyze(rows: list[FundRow]) -> AnalysisResult:
     reduce = [s for s in all_scores if s.label == "Reduce / Replace"]
 
     notes: list[str] = []
-    notes.append(
-        "Expense ratio data unavailable in this CSV — Fees Analyst section "
-        "renders as 'data unavailable'.",
+    has_fees = any(
+        r.expense_net is not None or r.expense_gross is not None
+        for r in rows
     )
+    if has_fees:
+        notes.append(
+            "Expense-ratio columns detected (Net / Gross) — Fees Analyst "
+            "renders the values from the CSV directly.",
+        )
+    else:
+        notes.append(
+            "Expense ratio data unavailable in this CSV — Fees Analyst "
+            "section renders as 'data unavailable'.",
+        )
     notes.append(
         "Factor regression / style box data unavailable — Factor Analyst "
         "section renders as 'data unavailable'.",
@@ -849,16 +964,39 @@ def render_markdown(result: AnalysisResult, *, title: str | None = None) -> str:
         out.append("_No redundant within-category overlap detected._")
         out.append("")
 
-    # --- Fees Analyst placeholder ---
+    # --- Fees Analyst ---
     out.append("## Fees Analyst")
     out.append("")
-    out.append(
-        "**data unavailable** — expense ratio is not present in this "
-        "CSV. Fee analysis is intentionally not fabricated; consult the "
-        "fund prospectus or plan summary for current expense ratios "
-        "before making any decision.",
-    )
-    out.append("")
+    fee_rows = [
+        r for r in result.rows
+        if r.expense_net is not None or r.expense_gross is not None
+    ]
+    if fee_rows:
+        out.append(
+            "Expense ratios from the uploaded CSV. Where both Net and "
+            "Gross are present, Net is the fee actually borne by "
+            "investors after waivers; Gross is the contractual maximum.",
+        )
+        out.append("")
+        out.append("| Symbol | Fund | Net Expense | Gross Expense |")
+        out.append("|---|---|---:|---:|")
+        for r in sorted(fee_rows, key=lambda x: (
+            x.expense_net if x.expense_net is not None else 99.0,
+            x.symbol,
+        )):
+            out.append(
+                f"| {r.symbol} | {r.name} | "
+                f"{_fmt_pct(r.expense_net)} | {_fmt_pct(r.expense_gross)} |"
+            )
+        out.append("")
+    else:
+        out.append(
+            "**data unavailable** — expense ratio is not present in this "
+            "CSV. Fee analysis is intentionally not fabricated; consult "
+            "the fund prospectus or plan summary for current expense "
+            "ratios before making any decision.",
+        )
+        out.append("")
 
     # --- Factor Analyst placeholder ---
     out.append("## Factor Analyst")
