@@ -1142,6 +1142,65 @@ python scaffold/run_one_go.py reports export --xlsx ~/reports.xlsx \
     --with-signals
 ```
 
+#### Auto-sync — no manual import / export needed
+
+Every analyst run finishes with an automatic **sync** step that imports
+any new trade-plan JSONs into the signal store and refreshes a small
+set of canonical exports under `scaffold/runs/exports/`:
+
+| File | Always | Notes |
+| --- | --- | --- |
+| `signals.csv` | yes | flat dump of every stored signal |
+| `signals.xlsx` | when `openpyxl` is installed | with `Signals` sheet (and `Backtest *` sheets when backtest ran) |
+| `backtest_summary.csv` | only when backtest ran | one row per horizon + meta footer |
+| `backtest_summary.xlsx` | when `openpyxl` + backtest | full per-signal / per-horizon detail |
+| `last_sync.json` | yes | timestamp + counts (used by the UI) |
+
+The simple workflow:
+
+1. `make single TICKER=NVDA` (or `multi`, or any other run).
+2. Open the **Report Library** at <http://127.0.0.1:8765/library> —
+   the *Signal store & exports* card shows the latest sync time and
+   download links for every export above.
+3. To trigger a sync without running the agents, click
+   **Sync signals & exports** on that page, run `make signals-sync`,
+   or `python scaffold/run_one_go.py signals sync`.
+
+```bash
+# Manual sync — same as the post-run hook, but standalone.
+python scaffold/run_one_go.py signals sync
+# Force the read-only forward-return backtest on:
+make signals-sync WITH_BACKTEST=1
+# Air-gapped sync for tests / no-network environments:
+python scaffold/run_one_go.py signals sync --prices-json prices.json --with-backtest
+```
+
+The exports are **idempotent**: re-running on an unchanged `runs_dir`
+writes the same content (modulo the `last_sync.json` timestamp) and
+the SQLite store's `UNIQUE(ticker, trade_date, report_primary_path)`
+index drops duplicate signals on the way in.
+
+**Settings** (`~/.tradingagents/config.yaml`, also editable from the
+*Settings* page) control the automation:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `auto_import_reports` | `true` | run `import-reports` after every analyst run |
+| `auto_export_signals` | `true` | refresh `signals.csv` / `.xlsx` after every run + after `signals import-reports` |
+| `auto_backtest_after_import` | `false` | also run the read-only backtest pass — off by default to avoid surprise yfinance calls |
+| `signal_benchmark` | `SPY` | benchmark for backtest relative returns |
+| `signal_horizons` | `[1, 5, 20, 60]` | horizons in trading rows |
+| `signal_tca_bps` | `0` | flat round-trip TCA haircut (bps) |
+
+**Protecting an export.** Drop a `<name>.keep` file beside any
+canonical export (e.g. `scaffold/runs/exports/signals.csv.keep`) and
+sync will refuse to overwrite that file. The whole `scaffold/runs/`
+tree is gitignored, so the exports never land in commits.
+
+**Override the exports directory.** Set
+`TRADINGAGENTS_EXPORTS_DIR=/path/to/exports` to write the canonical
+files anywhere else (CI artifact dir, external drive, etc.).
+
 #### Schema
 
 One row per signal, schema `signal-store/v1`:

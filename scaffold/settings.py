@@ -172,6 +172,17 @@ class Settings:
     max_risk_per_trade_pct: float = 0.5
     min_reward_risk: float = 1.5
     follow_up_days: int = 7
+    # Signal-store automation. Safe defaults: auto-import / auto-export
+    # ON so users don't have to remember the manual CLI dance, backtest
+    # OFF so we don't surprise people with a network call to yfinance.
+    auto_import_reports: bool = True
+    auto_export_signals: bool = True
+    auto_backtest_after_import: bool = False
+    signal_benchmark: str = "SPY"
+    signal_horizons: list[int] = field(
+        default_factory=lambda: [1, 5, 20, 60]
+    )
+    signal_tca_bps: float = 0.0
     # User-configured data-source rows. When empty, the scaffold falls
     # back to DEFAULT_DATA_PROVIDER_ORDER (alpaca → yahoo).
     data_sources: list[DataSource] = field(default_factory=list)
@@ -188,6 +199,7 @@ class Settings:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["custom_retirement_tickers"] = list(self.custom_retirement_tickers)
+        d["signal_horizons"] = list(self.signal_horizons)
         d["data_sources"] = [
             ds.to_dict() if isinstance(ds, DataSource) else dict(ds)
             for ds in self.data_sources
@@ -441,6 +453,67 @@ def _validate_data_source(raw: Any, index: int) -> DataSource:
     )
 
 
+def _validate_bool(value: Any, *, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"{label} must be a boolean, got {value!r}")
+
+
+def _validate_signal_benchmark(value: Any) -> str:
+    """Permit a single ticker (e.g. SPY) or empty string for "no benchmark"."""
+    if value in (None, ""):
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"signal_benchmark must be a string, got {type(value).__name__}"
+        )
+    s = value.strip().upper()
+    if not s:
+        return ""
+    if not _TICKER_RE.match(s):
+        raise ValueError(f"invalid signal_benchmark {value!r}")
+    return s
+
+
+def _validate_signal_horizons(raw: Any) -> list[int]:
+    if raw in (None, ""):
+        return [1, 5, 20, 60]
+    if isinstance(raw, str):
+        parts = [p for p in re.split(r"[\s,;]+", raw) if p]
+    elif isinstance(raw, (list, tuple)):
+        parts = list(raw)
+    else:
+        raise ValueError(
+            f"signal_horizons must be a list or string, got {type(raw).__name__}"
+        )
+    out: list[int] = []
+    seen: set[int] = set()
+    for p in parts:
+        if isinstance(p, bool):
+            raise ValueError("signal_horizons must be integers, not bool")
+        try:
+            n = int(p)
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid signal_horizons entry {p!r}") from None
+        if n <= 0 or n > 2520:  # ~10 trading years upper bound
+            raise ValueError(
+                f"signal_horizons entries must be between 1 and 2520; got {n}"
+            )
+        if n in seen:
+            continue
+        seen.add(n)
+        out.append(n)
+    if not out:
+        out = [1, 5, 20, 60]
+    return out
+
+
 def _validate_data_sources(raw: Any) -> list[DataSource]:
     if raw in (None, ""):
         return []
@@ -540,6 +613,30 @@ def validate_settings(payload: dict) -> Settings:
             payload.get("follow_up_days", base.follow_up_days),
             label="follow_up_days", min_v=1, max_v=365, integer=True,
         )),
+        auto_import_reports=_validate_bool(
+            payload.get("auto_import_reports", base.auto_import_reports),
+            label="auto_import_reports",
+        ),
+        auto_export_signals=_validate_bool(
+            payload.get("auto_export_signals", base.auto_export_signals),
+            label="auto_export_signals",
+        ),
+        auto_backtest_after_import=_validate_bool(
+            payload.get(
+                "auto_backtest_after_import", base.auto_backtest_after_import
+            ),
+            label="auto_backtest_after_import",
+        ),
+        signal_benchmark=_validate_signal_benchmark(
+            payload.get("signal_benchmark", base.signal_benchmark),
+        ),
+        signal_horizons=_validate_signal_horizons(
+            payload.get("signal_horizons", base.signal_horizons),
+        ),
+        signal_tca_bps=_validate_number(
+            payload.get("signal_tca_bps", base.signal_tca_bps),
+            label="signal_tca_bps", min_v=0.0, max_v=10_000.0,
+        ),
         data_sources=_validate_data_sources(
             payload.get("data_sources", base.data_sources),
         ),

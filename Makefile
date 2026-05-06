@@ -54,7 +54,8 @@ UI_HOST ?= 127.0.0.1
 	preflight preflight-net preflight-smoke ui \
 	status clean-runs clean-uploads clean-all secret-scan \
 	reports-list reports-xlsx reports-clean-unkept \
-	reports-clean-uploads reports-clean-logs
+	reports-clean-uploads reports-clean-logs \
+	signals-sync
 
 help:
 	@echo "Targets:"
@@ -82,6 +83,7 @@ help:
 	@echo "  reports-clean-unkept   Delete every run NOT marked kept"
 	@echo "  reports-clean-uploads  Empty scaffold/uploads"
 	@echo "  reports-clean-logs     Empty scaffold/runs/_web_logs"
+	@echo "  signals-sync   Import new signals + refresh exports (WITH_BACKTEST=1 also runs backtest)"
 
 preflight:
 	$(ONEGO) preflight
@@ -217,3 +219,17 @@ reports-clean-uploads:
 
 reports-clean-logs:
 	$(ONEGO) reports clean --logs --yes
+
+# ----- signal store + auto-export -------------------------------------------
+# `signals-sync` runs the canonical import → export (→ optional backtest)
+# pipeline. After every run.py the same hook fires automatically — this
+# target is here for ad-hoc CLI use and CI smoke tests. Override with
+# WITH_BACKTEST=1 to force the read-only forward-return pass on.
+
+WITH_BACKTEST ?=
+
+.PHONY: signals-sync
+
+signals-sync:
+	$(ONEGO) signals sync \
+		$(if $(WITH_BACKTEST),--with-backtest,)
