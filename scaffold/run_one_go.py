@@ -541,6 +541,61 @@ def cmd_options(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_models(args: argparse.Namespace) -> int:
+    """Discover available models for a provider (or all of them).
+
+    Reads keys from process env / repo ``.env`` via the keys-manager
+    helpers; never echoes secret values. Output is plain text by
+    default; ``--json`` emits the discovery payload verbatim.
+    """
+    sys.path.insert(0, str(SCAFFOLD))
+    import model_discovery  # type: ignore[import-not-found]
+
+    sub = getattr(args, "models_command", None)
+    if sub == "list":
+        provider = (getattr(args, "provider", None) or "").strip().lower()
+        if provider in ("", "all"):
+            data = model_discovery.list_all_models()
+            if args.json:
+                print(json.dumps(data, indent=2))
+                return 0
+            for prov in data["providers"]:
+                row = data["results"].get(prov, {})
+                if row.get("ok"):
+                    names = [m["name"] for m in row.get("models") or []]
+                    print(f"[models] {prov}: {len(names)} model(s)")
+                    for n in names:
+                        print(f"    {n}")
+                elif row.get("implemented") is False:
+                    print(f"[models] {prov}: not implemented")
+                else:
+                    err = row.get("error") or "unavailable"
+                    print(f"[models] {prov}: {err}")
+            any_ok = any(
+                (data["results"].get(p) or {}).get("ok")
+                for p in data["providers"]
+            )
+            return 0 if any_ok else 1
+        data = model_discovery.list_models(provider)
+        if args.json:
+            print(json.dumps(data, indent=2))
+            return 0 if data.get("ok") else 1
+        if data.get("ok"):
+            names = [m["name"] for m in data.get("models") or []]
+            print(f"[models] {provider}: {len(names)} model(s)")
+            for n in names:
+                print(f"    {n}")
+            return 0
+        if data.get("implemented") is False:
+            print(f"[models] {provider}: not implemented", file=sys.stderr)
+            return 2
+        err = data.get("error") or "unavailable"
+        print(f"[models] {provider}: {err}", file=sys.stderr)
+        return 1
+    print(f"[models] unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
 def cmd_keys(args: argparse.Namespace) -> int:
     """API-key manager — set / unset / list / check.
 
@@ -1199,6 +1254,26 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Pre-fill the trade-date field. "
                            "Default: today's local date.")
 
+    p_models = sub.add_parser(
+        "models",
+        help="Discover available models for a provider (Ollama, OpenAI, "
+             "Anthropic, Google, …). Read-only — uses .env keys, never "
+             "echoes them.",
+    )
+    models_sub = p_models.add_subparsers(dest="models_command", required=True)
+    p_models_list = models_sub.add_parser(
+        "list", help="List models for a provider (or all of them).",
+    )
+    p_models_list.add_argument(
+        "--provider", default="all",
+        help="Provider name (ollama, openai, anthropic, google, deepseek, "
+             "openrouter, xai). Default: all.",
+    )
+    p_models_list.add_argument(
+        "--json", action="store_true",
+        help="Emit the raw JSON discovery payload instead of a table.",
+    )
+
     p_keys = sub.add_parser(
         "keys",
         help="Manage API keys in .env safely (set / unset / list / check).",
@@ -1437,6 +1512,7 @@ def main(argv: list[str] | None = None) -> int:
         "ui": cmd_ui,
         "reports": cmd_reports,
         "keys": cmd_keys,
+        "models": cmd_models,
         "signals": cmd_signals,
     }
     handler = handlers.get(args.command)

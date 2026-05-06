@@ -491,6 +491,49 @@ Provider/model overrides (any subcommand): `--provider openai
 loaded from `.env` at the repo root. **No automatic order placement;
 Alpaca is read-only. Educational use only — not financial advice.**
 
+#### Choosing models
+
+The scaffold can discover available models for you so you don't have
+to remember exact model IDs.
+
+**Web UI.** Open <http://127.0.0.1:8765/settings>. Under the
+**Models** heading click **Refresh models** — the dropdowns for
+*Default deep model*, *Default quick model*, and *Default Ollama
+model* populate from the providers you have set up:
+
+* `ollama` — installed local models from
+  `127.0.0.1:11434/api/tags` (no key needed).
+* `openai`, `anthropic`, `google`, `deepseek`, `openrouter`, `xai` —
+  models the provider's `/v1/models` endpoint exposes for the API
+  key in your `.env`. Set the key under the **API keys** panel
+  first, then click **Refresh models** again.
+
+The run form's *Deep model* / *Quick model* inputs use the same
+discovery — switch the *Provider* dropdown and click **Refresh
+models** to repopulate. Manual override is always allowed: type a
+model name even if discovery is unavailable.
+
+**API keys are never returned** by the discovery endpoints. The
+payload only contains the env-var name (e.g. `OPENAI_API_KEY`) and a
+boolean `key_present`.
+
+**CLI.** The `models` subcommand provides the same discovery:
+
+```bash
+# Every supported provider, table-style:
+python scaffold/run_one_go.py models list
+
+# Just one provider:
+python scaffold/run_one_go.py models list --provider ollama
+python scaffold/run_one_go.py models list --provider openai
+
+# Raw JSON (for scripting):
+python scaffold/run_one_go.py models list --provider anthropic --json
+```
+
+Discovery is read-only — it never writes to `.env`, and the API key
+value is never echoed in stdout, stderr, or the JSON payload.
+
 #### Default Ollama model
 
 The default Ollama model is `qwen2.5:14b`, but every entry point — CLI,

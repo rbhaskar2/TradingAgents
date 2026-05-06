@@ -78,6 +78,7 @@ sys.path.insert(0, str(SCAFFOLD))
 from _defaults import default_ollama_model  # noqa: E402
 import settings as user_settings  # noqa: E402
 import keys_manager  # noqa: E402
+import model_discovery  # noqa: E402
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB — positions CSVs are small.
@@ -1327,14 +1328,18 @@ INDEX_HTML = """<!doctype html>
       </label>
       <label>Deep model <span class=\"hint\" id=\"deep-model-hint\"></span>
         <input type=\"text\" name=\"deep_model\" id=\"deep_model\" value=\"__DEFAULT_MODEL__\"
-               list=\"ollama-models\" autocomplete=\"off\">
+               list=\"discovered-models\" autocomplete=\"off\">
       </label>
       <label>Quick model <span class=\"hint\" id=\"quick-model-hint\"></span>
         <input type=\"text\" name=\"quick_model\" id=\"quick_model\" value=\"__DEFAULT_QUICK_MODEL__\"
-               list=\"ollama-models\" autocomplete=\"off\">
+               list=\"discovered-models\" autocomplete=\"off\">
       </label>
     </div>
-    <datalist id=\"ollama-models\"></datalist>
+    <div class=\"row\" style=\"margin-top:-6px\">
+      <button type=\"button\" class=\"link\" id=\"refresh-models-btn\">Refresh models</button>
+      <span class=\"hint\">Manual override is fine — type a model name even if discovery is unavailable.</span>
+    </div>
+    <datalist id=\"discovered-models\"></datalist>
 
     <label class=\"full\">Tickers <span class=\"hint\">(space, comma, or newline separated)</span>
       <textarea name=\"tickers\" id=\"tickers\" rows=\"2\" placeholder=\"NVDA AAPL MSFT\"></textarea>
@@ -2200,36 +2205,49 @@ $('#preflight-btn').addEventListener('click', async () => {
   }
 });
 
-async function fetchOllamaModels() {
-  const dl = $('#ollama-models');
+async function fetchModelsForProvider() {
+  const dl = $('#discovered-models');
   const deepHint = $('#deep-model-hint');
   const quickHint = $('#quick-model-hint');
   const setHint = (msg) => {
     if (deepHint) deepHint.textContent = msg;
     if (quickHint) quickHint.textContent = msg;
   };
-  setHint('(loading…)');
+  const provSel = document.querySelector('select[name=\"provider\"]');
+  const provider = (provSel && provSel.value) || 'ollama';
+  setHint('(loading ' + provider + '…)');
   try {
-    const r = await fetch('/api/ollama/models');
+    const r = await fetch('/api/models/' + encodeURIComponent(provider));
     const data = await r.json();
     if (!data.ok || !Array.isArray(data.models) || !data.models.length) {
       dl.innerHTML = '';
-      setHint(data.error ? '(Ollama: ' + data.error + ' — type a model name)'
-                         : '(Ollama unreachable — type a model name)');
+      if (data.implemented === false) {
+        setHint('(no auto-discovery for ' + provider + ' — type a model name)');
+      } else if (data.env_var && !data.key_present) {
+        setHint('(' + data.env_var + ' missing — set it in Settings, then refresh)');
+      } else if (data.error) {
+        setHint('(' + provider + ': ' + data.error + ' — type a model name)');
+      } else {
+        setHint('(' + provider + ' unreachable — type a model name)');
+      }
       return;
     }
     dl.innerHTML = data.models.map(m =>
-      `<option value="${escapeHTML(m.name)}"></option>`
+      `<option value=\"${escapeHTML(m.name)}\"></option>`
     ).join('');
-    setHint('(' + data.models.length + ' local models)');
+    setHint('(' + data.models.length + ' models from ' + provider + ')');
   } catch (e) {
     dl.innerHTML = '';
-    setHint('(Ollama unreachable — type a model name)');
+    setHint('(' + provider + ' lookup failed — type a model name)');
   }
 }
 
 window._defaultDate = $('#trade_date').value;
-fetchOllamaModels();
+fetchModelsForProvider();
+const _runRefreshBtn = document.getElementById('refresh-models-btn');
+if (_runRefreshBtn) _runRefreshBtn.addEventListener('click', fetchModelsForProvider);
+const _runProvSel = document.querySelector('select[name=\"provider\"]');
+if (_runProvSel) _runProvSel.addEventListener('change', fetchModelsForProvider);
 refreshJobs();
 refreshReports();
 setInterval(refreshJobs, 4000);
@@ -2736,15 +2754,20 @@ SETTINGS_HTML = """<!doctype html>
       <label>Default run depth
         <select name=\"default_run_depth\" id=\"default_run_depth\"></select>
       </label>
-      <label>Default Ollama model
-        <input type=\"text\" name=\"default_ollama_model\" id=\"default_ollama_model\">
+      <label>Default Ollama model <span class=\"hint\" id=\"default_ollama_model_hint\"></span>
+        <input type=\"text\" name=\"default_ollama_model\" id=\"default_ollama_model\"
+               list=\"settings-models-ollama\" autocomplete=\"off\">
       </label>
-      <label>Default deep model
-        <input type=\"text\" name=\"default_deep_model\" id=\"default_deep_model\">
+      <label>Default deep model <span class=\"hint\" id=\"default_deep_model_hint\"></span>
+        <input type=\"text\" name=\"default_deep_model\" id=\"default_deep_model\"
+               list=\"settings-models-current\" autocomplete=\"off\">
       </label>
-      <label>Default quick model
-        <input type=\"text\" name=\"default_quick_model\" id=\"default_quick_model\">
+      <label>Default quick model <span class=\"hint\" id=\"default_quick_model_hint\"></span>
+        <input type=\"text\" name=\"default_quick_model\" id=\"default_quick_model\"
+               list=\"settings-models-current\" autocomplete=\"off\">
       </label>
+      <datalist id=\"settings-models-current\"></datalist>
+      <datalist id=\"settings-models-ollama\"></datalist>
       <label>Trade date mode
         <select name=\"default_trade_date_mode\" id=\"default_trade_date_mode\"></select>
       </label>
@@ -2776,6 +2799,21 @@ SETTINGS_HTML = """<!doctype html>
         <input type=\"number\" step=\"1\" min=\"1\" max=\"365\" name=\"follow_up_days\" id=\"follow_up_days\">
       </label>
     </div>
+    <h2 style=\"margin-top:24px\">Models</h2>
+    <p class=\"hint\">
+      Click <strong>Refresh models</strong> to populate the dropdowns
+      above with whatever the configured provider exposes — Ollama
+      lists locally installed models, OpenAI / Anthropic / Google list
+      what their API key entitles you to. Cloud lookups need the
+      provider's API key in <code>.env</code>; without one the dropdown
+      stays empty and you can still type the model name manually.
+      <strong>API key values are never sent back from this endpoint.</strong>
+    </p>
+    <div class=\"row\" style=\"margin:6px 0\">
+      <button type=\"button\" class=\"link\" id=\"refreshModelsBtn\">Refresh models</button>
+      <span id=\"modelsStatus\" class=\"hint\"></span>
+    </div>
+    <div id=\"modelsPanel\" class=\"hint\"></div>
     <h2 style=\"margin-top:24px\">API keys</h2>
     <p class=\"hint\">
       Keys live in <code>.env</code> at the repo root, never in the
@@ -2946,6 +2984,113 @@ async function loadSettings() {
   return data;
 }
 
+// ----- Model discovery -----------------------------------------------------
+//
+// Populate <datalist> elements driving the deep / quick / ollama model
+// inputs from /api/models. The endpoint never returns API key values;
+// we surface only the env-var name and a key_present flag so the user
+// knows which providers are missing keys. If discovery fails, the
+// inputs remain free-text — users can always type a model manually.
+let LAST_MODELS_RESULT = null;
+
+function fillDatalist(id, names) {
+  const dl = document.getElementById(id);
+  if (!dl) return;
+  if (!names || !names.length) {
+    dl.innerHTML = '';
+    return;
+  }
+  dl.innerHTML = names.map(
+    (n) => '<option value=\"' + escapeHtml(n) + '\"></option>'
+  ).join('');
+}
+
+function applyModelLists(result) {
+  // result = {providers, results: {provider: {ok, models: [{name}]}}}
+  const provSel = document.getElementById('default_provider');
+  const provider = (provSel && provSel.value) || 'ollama';
+  const results = (result && result.results) || {};
+  const cur = results[provider] || {};
+  const curNames = ((cur.models) || []).map((m) => m.name);
+  const ollamaRes = results.ollama || {};
+  const ollamaNames = ((ollamaRes.models) || []).map((m) => m.name);
+  fillDatalist('settings-models-current', curNames);
+  fillDatalist('settings-models-ollama', ollamaNames);
+
+  const setHint = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  if (cur.ok) {
+    setHint('default_deep_model_hint', '(' + curNames.length + ' from ' + provider + ')');
+    setHint('default_quick_model_hint', '(' + curNames.length + ' from ' + provider + ')');
+  } else if (cur.implemented === false) {
+    setHint('default_deep_model_hint',
+      '(no discovery for ' + provider + ' — type a model name)');
+    setHint('default_quick_model_hint',
+      '(no discovery for ' + provider + ' — type a model name)');
+  } else {
+    const reason = cur.error ? ': ' + cur.error : '';
+    setHint('default_deep_model_hint', '(' + provider + ' lookup failed' + reason + ')');
+    setHint('default_quick_model_hint', '(' + provider + ' lookup failed' + reason + ')');
+  }
+  if (ollamaRes.ok) {
+    setHint('default_ollama_model_hint', '(' + ollamaNames.length + ' local)');
+  } else {
+    const reason = ollamaRes.error ? ': ' + ollamaRes.error : '';
+    setHint('default_ollama_model_hint', '(Ollama lookup failed' + reason + ')');
+  }
+}
+
+function renderModelsPanel(result) {
+  const panel = document.getElementById('modelsPanel');
+  if (!panel) return;
+  if (!result || !result.results) {
+    panel.innerHTML = '';
+    return;
+  }
+  const rows = (result.providers || []).map((p) => {
+    const r = result.results[p] || {};
+    const status = r.ok
+      ? '<span style=\"color:#4caf50\">' + ((r.models || []).length) + ' models</span>'
+      : (r.implemented === false
+          ? '<span class=\"hint\">no discovery</span>'
+          : '<span style=\"color:#e57373\">' + escapeHtml(r.error || 'unavailable') + '</span>');
+    const keyHint = r.env_var
+      ? ('<span class=\"hint\">key ' + escapeHtml(r.env_var) + ': '
+         + (r.key_present ? '<span style=\"color:#4caf50\">set</span>'
+                          : '<span style=\"color:#e57373\">missing</span>')
+         + '</span>')
+      : '<span class=\"hint\">no key required</span>';
+    return '<li><strong>' + escapeHtml(p) + '</strong> — ' + status
+           + ' · ' + keyHint + '</li>';
+  }).join('');
+  panel.innerHTML = '<ul style=\"margin:4px 0;padding-left:18px\">' + rows + '</ul>';
+}
+
+async function refreshModels() {
+  const status = document.getElementById('modelsStatus');
+  if (status) status.textContent = 'discovering…';
+  try {
+    const r = await fetch('/api/models');
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    LAST_MODELS_RESULT = data;
+    applyModelLists(data);
+    renderModelsPanel(data);
+    if (status) {
+      const ok = (data.providers || []).filter(
+        (p) => (data.results[p] || {}).ok
+      ).length;
+      status.textContent = 'discovered ' + ok + '/'
+        + (data.providers || []).length + ' providers';
+      setTimeout(() => { if (status.textContent.startsWith('discovered')) status.textContent = ''; }, 4000);
+    }
+  } catch (exc) {
+    if (status) status.textContent = 'failed: ' + (exc.message || exc);
+  }
+}
+
 async function saveSettings() {
   const status = $$$('#settingsStatus');
   const errBox = $$$('#settingsError');
@@ -2987,6 +3132,10 @@ document.getElementById('settingsForm').addEventListener('submit', (ev) => {
   ev.preventDefault(); saveSettings();
 });
 document.getElementById('resetBtn').addEventListener('click', resetSettings);
+document.getElementById('refreshModelsBtn').addEventListener('click', refreshModels);
+document.getElementById('default_provider').addEventListener('change', () => {
+  if (LAST_MODELS_RESULT) applyModelLists(LAST_MODELS_RESULT);
+});
 document.getElementById('addDataSourceBtn').addEventListener('click', () => {
   const tbl = document.getElementById('dataSourcesTable');
   const idx = tbl.querySelectorAll('.data-source-row').length;
@@ -3162,7 +3311,7 @@ async function unsetProvider(provider) {
   }
 }
 loadApiKeys();
-loadSettings();
+loadSettings().then(refreshModels).catch(() => refreshModels());
 </script>
 </body>
 </html>
@@ -3654,6 +3803,44 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/ollama/models":
             self._send_json(HTTPStatus.OK, list_ollama_models())
+            return
+        if path == "/api/models":
+            # Aggregate model discovery across every supported provider.
+            # The payload never echoes API key values — only env-var
+            # names and a boolean ``key_present``.
+            qs = parse_qs(url.query)
+            wanted = qs.get("providers")
+            chosen: list[str] | None = None
+            if wanted:
+                # ?providers=openai,anthropic — keep only known names.
+                names: list[str] = []
+                for raw in wanted:
+                    for token in str(raw).split(","):
+                        t = token.strip().lower()
+                        if t and t in model_discovery.supported_providers():
+                            names.append(t)
+                chosen = names or None
+            try:
+                data = model_discovery.list_all_models(providers=chosen)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, data)
+            return
+        if path.startswith("/api/models/"):
+            provider = path[len("/api/models/"):].strip("/").lower()
+            if not provider:
+                self._send_json(HTTPStatus.BAD_REQUEST,
+                                {"error": "provider required"})
+                return
+            try:
+                data = model_discovery.list_models(provider)
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, data)
             return
         if path.startswith("/reports/view/"):
             rel = unquote(path[len("/reports/view/"):])
