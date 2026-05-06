@@ -1,31 +1,66 @@
-from tradingagents.graph.trading_graph import TradingAgentsGraph
-from tradingagents.default_config import DEFAULT_CONFIG
+"""Ad-hoc demo of the upstream TradingAgents API.
+
+This is **not** the recommended entry point for new users. Prefer
+``python scaffold/run_one_go.py single <TICKER>`` (or ``make single
+TICKER=<TICKER>``), which centralizes config, defaults, and safety
+rails. This script is kept only as a minimal illustration of how the
+upstream ``TradingAgentsGraph.propagate(...)`` call shape looks.
+
+Education / research only — not financial advice. No order placement.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import date
 
 from dotenv import load_dotenv
+
+from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.graph.trading_graph import TradingAgentsGraph
 
 # Load environment variables from .env file
 load_dotenv()
 
-# Create a custom config
-config = DEFAULT_CONFIG.copy()
-config["deep_think_llm"] = "gpt-5.4-mini"  # Use a different model
-config["quick_think_llm"] = "gpt-5.4-mini"  # Use a different model
-config["max_debate_rounds"] = 1  # Increase debate rounds
 
-# Configure data vendors (default uses yfinance, no extra API keys needed)
-config["data_vendors"] = {
-    "core_stock_apis": "yfinance",           # Options: alpha_vantage, yfinance
-    "technical_indicators": "yfinance",      # Options: alpha_vantage, yfinance
-    "fundamental_data": "yfinance",          # Options: alpha_vantage, yfinance
-    "news_data": "yfinance",                 # Options: alpha_vantage, yfinance
-}
+def _today_iso() -> str:
+    return date.today().isoformat()
 
-# Initialize with custom config
-ta = TradingAgentsGraph(debug=True, config=config)
 
-# forward propagate
-_, decision = ta.propagate("NVDA", "2024-05-10")
-print(decision)
+def _resolve_trade_date(argv: list[str]) -> str:
+    """Use the first CLI arg if it looks like YYYY-MM-DD, else today."""
+    if len(argv) >= 2 and len(argv[1]) == 10 and argv[1][4] == "-" and argv[1][7] == "-":
+        return argv[1]
+    return _today_iso()
 
-# Memorize mistakes and reflect
-# ta.reflect_and_remember(1000) # parameter is the position returns
+
+def main() -> int:
+    config = DEFAULT_CONFIG.copy()
+    # Allow callers to swap the model without editing the file.
+    config["deep_think_llm"] = os.environ.get(
+        "TRADINGAGENTS_DEFAULT_MODEL", "gpt-5.4-mini"
+    )
+    config["quick_think_llm"] = os.environ.get(
+        "TRADINGAGENTS_DEFAULT_MODEL", "gpt-5.4-mini"
+    )
+    config["max_debate_rounds"] = 1
+
+    config["data_vendors"] = {
+        "core_stock_apis": "yfinance",
+        "technical_indicators": "yfinance",
+        "fundamental_data": "yfinance",
+        "news_data": "yfinance",
+    }
+
+    ticker = sys.argv[2] if len(sys.argv) >= 3 else "NVDA"
+    trade_date = _resolve_trade_date(sys.argv)
+
+    ta = TradingAgentsGraph(debug=True, config=config)
+    _, decision = ta.propagate(ticker, trade_date)
+    print(decision)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
