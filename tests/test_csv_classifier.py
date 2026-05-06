@@ -409,3 +409,44 @@ def test_cli_csv_inspect_unsupported(tmp_path, capsys):
     # Non-zero exit when unsupported.
     assert rc != 0
     assert "csv_type" in out
+
+
+# ---------------------------------------------------------------------------
+# Regression: malformed Excel-exported CSVs (overflow rows, blank/dup headers)
+# ---------------------------------------------------------------------------
+
+
+BOOK2_OVERFLOW_CSV = (
+    b"\xef\xbb\xbfSymbol,Name\n"
+    b"AAPL,Apple Inc,extra1,extra2\n"
+    b"MSFT,Microsoft\n"
+    b",\n"
+    b"GOOG,Alphabet,stray\n"
+)
+
+
+def test_classifier_does_not_crash_on_dictreader_overflow():
+    """csv.DictReader puts overflow cells under key None as a list — used to
+    crash with AttributeError: 'list' object has no attribute 'strip'."""
+    r = csv_classifier.classify_csv(BOOK2_OVERFLOW_CSV)
+    assert r.symbols[:1] == ["AAPL"]
+    assert any("extra_columns" in n for n in r.notes)
+
+
+def test_classifier_normalizes_blank_and_duplicate_headers():
+    payload = (
+        b"Symbol,,Name,Symbol,Notes\n"
+        b"AAPL,,Apple,X,hi\n"
+        b"MSFT,,Microsoft,Y,there\n"
+    )
+    r = csv_classifier.classify_csv(payload)
+    assert "AAPL" in r.symbols
+    notes = " ".join(r.notes)
+    assert "blank header" in notes or "duplicate" in notes
+
+
+def test_classifier_unsupported_lists_columns_seen():
+    """Improved error message exposes which columns *were* present."""
+    r = csv_classifier.classify_csv(UNSUPPORTED_CSV)
+    assert r.ok is False
+    assert r.error and "Columns seen" in r.error

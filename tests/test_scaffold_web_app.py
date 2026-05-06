@@ -1085,7 +1085,7 @@ class TestCsvPreview:
         bad = b"Foo,Bar\n1,2\n3,4\n"
         out = web_app.preview_csv(bad)
         assert out["ok"] is False
-        assert "no Symbol/Ticker column" in (out["error"] or "")
+        assert "Symbol/Ticker column" in (out["error"] or "")
 
     def test_empty_payload_returns_error(self):
         out = web_app.preview_csv(b"")
@@ -1174,6 +1174,118 @@ class TestCsvPreview:
                 assert exc.code == 400
                 err = json.loads(exc.read())
                 assert "no CSV" in err["error"]
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# CSV preview — overflow rows, BOM, blank/duplicate headers (regression
+# guard for the Book2-like AttributeError: 'list' object has no attribute
+# 'strip' crash from csv.DictReader's ``None: [..]`` overflow key).
+# ---------------------------------------------------------------------------
+
+
+# Book2-like Excel export: more cells in some rows than the header. csv.DictReader
+# packs the overflow under the special key ``None`` as a list.
+_BOOK2_OVERFLOW_CSV = (
+    b"\xef\xbb\xbfSymbol,Name\n"
+    b"AAPL,Apple Inc,extra1,extra2\n"
+    b"MSFT,Microsoft\n"
+    b",\n"
+    b"GOOG,Alphabet,stray\n"
+)
+
+
+@pytest.mark.unit
+class TestCsvPreviewOverflowAndMalformed:
+    def test_dictreader_none_overflow_does_not_crash(self):
+        """Rows with more cells than headers used to raise
+        ``AttributeError: 'list' object has no attribute 'strip'``."""
+        out = web_app.preview_csv(_BOOK2_OVERFLOW_CSV)
+        assert out["ok"] is True
+        assert out["symbols"] == ["AAPL", "MSFT", "GOOG"]
+        assert any("extra_columns" in w for w in out.get("warnings", []))
+
+    def test_book2_like_with_bom_and_blank_rows(self):
+        # Leading blank rows + BOM still parse, retaining overflow warning.
+        payload = b"\xef\xbb\xbf\n\n,\nSymbol,Name\nAAPL,Apple,bonus,stuff\n"
+        out = web_app.preview_csv(payload)
+        assert out["ok"] is True
+        assert "AAPL" in out["symbols"]
+        assert any("extra_columns" in w for w in out.get("warnings", []))
+
+    def test_no_symbol_column_lists_recognized_columns(self):
+        out = web_app.preview_csv(b"Foo,Bar\n1,2\n3,4\n")
+        assert out["ok"] is False
+        msg = out["error"] or ""
+        assert "No Symbol/Ticker column" in msg
+        assert "Foo" in msg and "Bar" in msg
+        assert "Auto" in msg  # tip mentions Auto mode
+
+    def test_blank_and_duplicate_headers_warn_not_crash(self):
+        payload = (
+            b"Symbol,,Name,Symbol,Notes\n"
+            b"AAPL,,Apple,X,hi\n"
+            b"MSFT,,Microsoft,Y,there\n"
+        )
+        out = web_app.preview_csv(payload)
+        assert out["ok"] is True
+        assert "AAPL" in out["symbols"]
+        warnings = " ".join(out.get("warnings", []))
+        assert "blank header" in warnings or "duplicate" in warnings
+
+    def test_whitespace_and_bom_in_headers_normalize(self):
+        payload = b"\xef\xbb\xbf  Symbol  , Name \nAAPL,Apple\n"
+        out = web_app.preview_csv(payload)
+        assert out["ok"] is True
+        assert out["symbol_column"] == "Symbol"
+        assert "AAPL" in out["symbols"]
+
+    def test_classifier_handles_overflow_and_blank_rows(self):
+        import csv_classifier
+        result = csv_classifier.classify_csv(_BOOK2_OVERFLOW_CSV).to_dict()
+        # Should NOT raise; returns a usable result with the warning note.
+        assert isinstance(result, dict)
+        assert result["symbols"][:1] == ["AAPL"]
+        assert any("extra_columns" in n for n in result.get("notes", []))
+
+    def test_preview_endpoint_returns_200_for_overflow_csv(self, tmp_path, monkeypatch):
+        """Repro of the user-reported crash: the /api/csv/preview endpoint
+        must respond 200 with the warning, not raise an exception."""
+        monkeypatch.setattr(web_app, "RUNS_DIR", tmp_path / "runs")
+        monkeypatch.setattr(web_app, "UPLOADS_DIR", tmp_path / "uploads")
+        web_app.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        web_app.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+        srv = web_app.make_server("127.0.0.1", 0, "2026-05-01")
+        host, port = srv.server_address[:2]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from urllib.request import urlopen, Request
+            boundary = "----X"
+            body = (
+                f"--{boundary}\r\n"
+                'Content-Disposition: form-data; name="csv"; filename="Book2.csv"\r\n'
+                "Content-Type: text/csv\r\n\r\n"
+            ).encode() + _BOOK2_OVERFLOW_CSV + (
+                f"\r\n--{boundary}--\r\n"
+            ).encode()
+            req = Request(
+                f"http://{host}:{port}/api/csv/preview",
+                data=body,
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST",
+            )
+            with urlopen(req) as resp:
+                assert resp.status == 200
+                data = json.loads(resp.read())
+            assert data["ok"] is True
+            assert data["filename"] == "Book2.csv"
+            assert data["symbols"][0] == "AAPL"
+            assert any("extra_columns" in w for w in data.get("warnings", []))
         finally:
             srv.shutdown()
             srv.server_close()
