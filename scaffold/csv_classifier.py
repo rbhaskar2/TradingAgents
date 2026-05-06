@@ -73,6 +73,25 @@ _SYMBOL_HEADERS = (
     "underlying", "underlying symbol",
 )
 
+# Headers that carry "Fund Name (TICKER)" — both the human-readable name
+# and the ticker live in the same cell, with the ticker in trailing
+# parentheses. Morningstar / Fidelity / Schwab plan exports use this.
+# When one of these is the only symbol-ish column, we extract the ticker
+# from the parenthetical and treat the leading text as the fund name.
+_SYMBOL_NAME_HEADERS = (
+    "symbol and name", "symbol / name", "symbol/name", "name and symbol",
+    "fund name", "name", "investment", "investment name", "investment option",
+    "security name", "security",
+)
+
+# Pattern that matches a trailing parenthetical token that looks like a
+# ticker, e.g. ``Vanguard Institutional Index Fund Institutional Plus
+# Shares (VIIIX)`` -> ``VIIIX``. We allow the same character set as the
+# main ticker pattern (letters, digits, dot, dash, caret) so symbols
+# like ``BRK.B`` survive. Ignored if the parenthetical is more than 32
+# chars (probably free-form text, not a ticker).
+_TRAILING_PAREN_TICKER_RE = re.compile(r"\(([A-Za-z0-9.\-\^]{1,32})\)\s*$")
+
 # Headers that strongly indicate a brokerage positions export.
 _PORTFOLIO_MARKERS = (
     "quantity", "current value", "market value", "cost basis",
@@ -81,11 +100,20 @@ _PORTFOLIO_MARKERS = (
     "account name", "account number", "account type", "description",
 )
 
-# Headers that mark a retirement-plan roster.
+# Headers that mark a retirement-plan roster. Includes both the
+# Fidelity-style ``1 Year %`` headers and the Morningstar-style
+# ``1 Yr`` / ``Life of Fund`` headers, plus the common Morningstar
+# columns (Category / Asset Class / expense-ratio Net+Gross / Overall
+# rating / YTD).
 _RETIREMENT_MARKERS = (
-    "asset class", "category", "1 year", "3 year", "5 year",
-    "10 year", "10 year/lof", "lof", "year/lof", "returns as of",
+    "asset class", "category", "morningstar category",
+    "1 year", "3 year", "5 year", "10 year",
+    "10 year/lof", "lof", "year/lof", "life of fund",
+    "1 yr", "3 yr", "5 yr", "10 yr",
+    "ytd", "returns as of",
     "fund name", "tier", "inception",
+    "net", "gross", "expense ratio", "net expense", "gross expense",
+    "overall", "morningstar rating",
 )
 
 # Headers that mark an options watchlist.
@@ -234,6 +262,8 @@ def _detect_header_row(text: str) -> int:
         for f in fields:
             if f in _SYMBOL_HEADERS:
                 return i
+            if f in _SYMBOL_NAME_HEADERS:
+                return i
             # Allow narrow partial match for compound headers like
             # "Fund Symbol" or "Security Symbol" — but require the
             # match to be at a word boundary, not in the middle of a
@@ -242,6 +272,30 @@ def _detect_header_row(text: str) -> int:
                 if f == h or f.endswith(" " + h) or f.startswith(h + " "):
                     return i
     return 0
+
+
+def extract_ticker_from_name_cell(raw: str) -> tuple[str | None, str]:
+    """Pull a ticker out of a ``Fund Name (TICKER)`` cell.
+
+    Returns ``(ticker_or_None, fund_name_without_ticker)``. The ticker
+    is normalized via ``normalize_symbol``; the fund name has the
+    trailing parenthetical stripped and surrounding whitespace cleaned.
+    If no parenthetical ticker is present, returns ``(None, raw)``.
+    """
+    if not isinstance(raw, str):
+        return None, ""
+    s = raw.strip()
+    if not s:
+        return None, ""
+    m = _TRAILING_PAREN_TICKER_RE.search(s)
+    if not m:
+        return None, s
+    candidate = m.group(1)
+    norm = normalize_symbol(candidate)
+    if norm is None:
+        return None, s
+    name = s[: m.start()].rstrip(" -–—\t").rstrip()
+    return norm, name
 
 
 def _find_symbol_column(fieldnames: list[str]) -> str | None:
@@ -253,6 +307,40 @@ def _find_symbol_column(fieldnames: list[str]) -> str | None:
     for f in fieldnames:
         if f and any(h in f.strip().lower() for h in _SYMBOL_HEADERS):
             return f
+    return None
+
+
+def _find_symbol_name_column(
+    fieldnames: list[str], *, strict: bool = True
+) -> str | None:
+    """Find a combined ``Fund Name (TICKER)`` column.
+
+    With ``strict=True`` (default), only the unambiguous combined
+    headers (``Symbol and name``, ``Symbol / Name``, ``Name and
+    symbol``) are matched — these carry both the human-readable name
+    and the ticker in the same cell.
+
+    With ``strict=False``, the looser aliases (``Fund Name``, ``Name``,
+    ``Investment``, etc.) are also accepted. The caller should only do
+    this when no plain ``Symbol`` / ``Ticker`` column is present, since
+    rosters frequently carry ``Symbol`` and ``Fund Name`` as separate
+    columns where the name does not contain the ticker.
+    """
+    strict_aliases = (
+        "symbol and name", "symbol / name", "symbol/name", "name and symbol",
+    )
+    aliases = strict_aliases if strict else _SYMBOL_NAME_HEADERS
+    lower_map = {f.strip().lower(): f for f in fieldnames if f}
+    for header in aliases:
+        if header in lower_map:
+            return lower_map[header]
+    for f in fieldnames:
+        if not f:
+            continue
+        low = f.strip().lower()
+        for h in strict_aliases:
+            if h in low:
+                return f
     return None
 
 
@@ -342,7 +430,26 @@ def classify_csv(
 
     result.columns = fieldnames
     lowered = {f.strip().lower() for f in fieldnames}
-    sym_col = _find_symbol_column(fieldnames)
+    # Prefer a *combined* "Symbol and name" / "Symbol / Name" column if
+    # present — those carry the ticker in trailing parentheses. We only
+    # check this first to avoid ``_find_symbol_column``'s substring rule
+    # mis-matching ``Symbol and name`` and then trying to normalize the
+    # whole fund-name string as a ticker. For looser aliases (``Fund
+    # Name``, ``Investment``, etc.) we *only* use them if no plain
+    # symbol column exists, since rosters often carry both ``Symbol``
+    # and ``Fund Name`` separately.
+    sym_name_col = _find_symbol_name_column(fieldnames, strict=True)
+    extract_from_name = False
+    if sym_name_col is not None:
+        sym_col: str | None = sym_name_col
+        extract_from_name = True
+    else:
+        sym_col = _find_symbol_column(fieldnames)
+        if sym_col is None:
+            sym_name_col = _find_symbol_name_column(fieldnames, strict=False)
+            if sym_name_col is not None:
+                sym_col = sym_name_col
+                extract_from_name = True
     result.symbol_column = sym_col
 
     # Per-classifier scoring. Higher score = more confident match.
@@ -382,12 +489,24 @@ def classify_csv(
         if sym_col is None:
             continue
         raw_sym = (row.get(sym_col) or "").strip()
-        norm = normalize_symbol(raw_sym)
-        if norm is None:
-            reason = _exclusion_reason(raw_sym)
-            if reason and len(excluded) < 25:
-                excluded.append({"reason": reason})
-            continue
+        if extract_from_name:
+            norm, _name = extract_ticker_from_name_cell(raw_sym)
+            if norm is None:
+                reason = (
+                    "no ticker in trailing parenthesis"
+                    if raw_sym
+                    else "blank symbol"
+                )
+                if len(excluded) < 25:
+                    excluded.append({"reason": reason})
+                continue
+        else:
+            norm = normalize_symbol(raw_sym)
+            if norm is None:
+                reason = _exclusion_reason(raw_sym)
+                if reason and len(excluded) < 25:
+                    excluded.append({"reason": reason})
+                continue
         if norm in seen:
             continue
         seen.add(norm)
@@ -404,7 +523,10 @@ def classify_csv(
     # Category + at least one returns column. We require >= 2 retirement
     # markers AND a symbol column.
     has_returns = any(
-        any(t in c for t in ("year", "lof", "1y", "3y", "5y", "10y"))
+        any(t in c for t in (
+            "year", "lof", "1y", "3y", "5y", "10y",
+            "1 yr", "3 yr", "5 yr", "10 yr", "life of fund",
+        ))
         for c in lowered
     )
     has_class = any(
