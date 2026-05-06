@@ -238,6 +238,18 @@ python scaffold/run_one_go.py preflight --smoke        # +dry-run smoke
 # Add --json for machine-readable output, --strict to fail on warnings.
 # API key values are never printed; only whether each key is set.
 
+# 2b. Manage API keys without ever pasting a secret on a shell line.
+#     Writes only to .env (chmod 0600), never to the settings YAML.
+python scaffold/run_one_go.py keys list                 # who's configured?
+python scaffold/run_one_go.py keys set openai           # secure prompt
+python scaffold/run_one_go.py keys set alpaca           # both vars
+python scaffold/run_one_go.py keys check                # exit 0 if any ready
+python scaffold/run_one_go.py keys unset openai         # remove from .env
+# The web UI's Settings page also has an "API keys" panel that shows
+# present/missing per provider and never echoes a value. If you typed a
+# real key into a "variable name" field by mistake, the validator will
+# point you at `keys set` instead — without echoing the value back.
+
 # 3. Smoke-test the scaffold offline (no LLM, no network)
 make test
 
