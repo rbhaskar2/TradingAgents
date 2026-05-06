@@ -1,0 +1,71 @@
+# Example config: TradingAgents wired to a LIVE Alpaca account for
+# READ-ONLY data + account snapshot. Order placement is OFF.
+#
+# Safety contract enforced by this config:
+#   * `alpaca.allow_order_placement` is false. The Alpaca client also
+#     refuses to submit orders even if a future caller flips this flag —
+#     order placement requires a separate human-confirmation flow that
+#     does not exist in this app.
+#   * Market data falls back to yfinance if Alpaca returns nothing or is
+#     misconfigured (the vendor router tries the configured vendor first,
+#     then walks the rest).
+#
+# Credentials are read from the environment. The recommended way on
+# macOS is to put them in a `.env` file at the repo root:
+#
+#   ALPACA_API_KEY=PK...
+#   ALPACA_SECRET_KEY=...
+#   # Legacy header names are also accepted as fallbacks:
+#   # APCA_API_KEY_ID=PK...
+#   # APCA_API_SECRET_KEY=...
+#
+# Then run:
+#   python scaffold/run.py --config scaffold/configs/live_with_alpaca.yaml --dry-run
+#   python scaffold/run.py --config scaffold/configs/live_with_alpaca.yaml
+
+run:
+  tickers: ["NVDA"]
+  # Leave null to track today's local date; set a specific YYYY-MM-DD
+  # only for a back-dated reproducible run.
+  trade_date: null
+  selected_analysts: ["market", "social", "news", "fundamentals"]
+  debug: true
+  output_dir: "scaffold/runs"
+
+llm:
+  provider: "openai"
+  deep_think_model: "gpt-5.4-mini"
+  quick_think_model: "gpt-5.4-mini"
+
+debate:
+  max_debate_rounds: 1
+  max_risk_discuss_rounds: 1
+
+# Use Alpaca for OHLCV; yfinance handles the rest. The vendor router will
+# silently fall back to yfinance if Alpaca returns no data — this keeps
+# the run usable when Alpaca's free-tier symbol coverage is limited.
+data_vendors:
+  core_stock_apis: "alpaca,yfinance"
+  technical_indicators: "yfinance"
+  fundamental_data: "yfinance"
+  news_data: "yfinance"
+
+checkpoint_enabled: false
+output_language: "English"
+
+custom_agents:
+  enabled: []
+
+alpaca:
+  enabled: true
+  # "live" hits api.alpaca.markets; "paper" hits paper-api.alpaca.markets.
+  # The user explicitly asked for live data + account integration here,
+  # but order placement is still disabled below.
+  mode: "live"
+  use_for_market_data: true
+  use_for_account_snapshot: true
+  # MUST stay false. Even if flipped, the client refuses to submit orders.
+  allow_order_placement: false
+  # Override URLs only if you have a custom proxy / sandbox.
+  trading_base_url: null
+  market_data_base_url: null

@@ -1,0 +1,137 @@
+# TradingAgents scaffold — default run configuration.
+#
+# This file is loaded by `scaffold/run.py`. It is a thin wrapper over the
+# library's DEFAULT_CONFIG; any key set here overrides the library default.
+# Keys you do not set fall through to tradingagents.default_config.DEFAULT_CONFIG.
+
+run:
+  # Symbols to analyze. The scaffold runs the agent graph once per symbol.
+  tickers: ["NVDA"]
+  # Trade/analysis date in YYYY-MM-DD. The framework treats this as the
+  # "as-of" date; data is pulled up to (but not beyond) this date. Leave
+  # null (or omit) to default to today's local date — that way the
+  # checked-in example never goes stale. Set an explicit date only for
+  # back-dated reproducible runs (e.g. trade_date: "2026-04-15").
+  trade_date: null
+  # Which built-in analyst roles to enable. Subset of:
+  #   market, social, news, fundamentals
+  # `social` is the upstream social-media / sentiment analyst.
+  selected_analysts: ["market", "social", "news", "fundamentals"]
+  # Verbose streaming of intermediate agent steps to stdout.
+  debug: true
+  # Where to write the per-run JSON summary. Resolved relative to repo root.
+  output_dir: "scaffold/runs"
+
+llm:
+  # Provider: openai | google | anthropic | xai | deepseek | dashscope |
+  #           zhipu | openrouter | ollama | azure
+  provider: "openai"
+  # Heavier model for slow-thinking / debate / synthesis nodes.
+  deep_think_model: "gpt-5.4-mini"
+  # Faster, cheaper model for tool calls and quick summarization.
+  quick_think_model: "gpt-5.4-mini"
+  # Optional reasoning-effort knobs (set null/None to use provider default).
+  openai_reasoning_effort: null
+  anthropic_effort: null
+  google_thinking_level: null
+  # Optional override of the provider HTTP endpoint (useful for proxies / Ollama).
+  backend_url: null
+
+debate:
+  # How many rounds the bull/bear researchers debate before the manager decides.
+  max_debate_rounds: 1
+  # How many rounds the risk team debates before the portfolio manager decides.
+  max_risk_discuss_rounds: 1
+
+# Data vendor selection. yfinance is the default and requires no API key.
+# Switch any of these to "alpha_vantage" if you have ALPHA_VANTAGE_API_KEY set.
+data_vendors:
+  core_stock_apis: "yfinance"
+  technical_indicators: "yfinance"
+  fundamental_data: "yfinance"
+  news_data: "yfinance"
+
+# Crash-recovery: when true, LangGraph persists state after every node so a
+# crashed run can be resumed.
+checkpoint_enabled: false
+
+# Output language for the final report ("English", "中文", "Español", ...).
+# Internal agent debate stays in English regardless.
+output_language: "English"
+
+# English-only language guard. Detects CJK / Chinese characters in agent
+# output and either warns, flags with a warning block, translates back to
+# English via the configured Ollama model, or fails the run. Modes:
+#   - off:        disable
+#   - warn:       log warning + append warning block (default)
+#   - flag:       silent warning block (no log)
+#   - translate:  attempt translation via Ollama; falls back to flag
+#   - fail:       abort the run on detection (CI-friendly)
+language_guard:
+  mode: "warn"
+
+# Report cleaner — post-processes the rendered Markdown before it is
+# written to disk. Strips internal/debug sections (judge_decision,
+# history, tool calls, ...), de-duplicates repeated headings, repairs
+# broken Markdown tables, and injects a top-of-report Decision Summary
+# card so the actionable signal is not buried. The raw, un-processed
+# Markdown is preserved as a sidecar ``*.raw.md`` file. Pass
+# ``--raw-report`` on the CLI to disable for a single run.
+report_cleaning: true
+  # Optional Ollama overrides for ``translate`` mode. Defaults to the
+  # quick-think model and ``llm.backend_url`` from above.
+  # ollama_model: "qwen2.5:14b"
+  # ollama_url:   "http://127.0.0.1:11434/v1"
+
+# Custom post-processing roles. These run AFTER the LangGraph completes,
+# using the same LLM provider/model configured above. They produce extra
+# Markdown sections in the report and extra entries under reports.* in
+# the JSON. Available roles:
+#   - options          — derivatives / options chain analyst (yfinance options)
+#   - macro            — macro / sector context analyst (yfinance metadata)
+#   - valuation        — equity valuation analyst (yfinance multiples)
+#   - congress_trading — STOCK Act / congressional buying-trend analyst.
+#                        Default provider is "stub" (data-unavailable);
+#                        set QUIVER_API_KEY / CAPITOLTRADES_API_KEY for
+#                        a future paid client.
+#   - whale_activity   — institutional / large-holder / unusual-volume
+#                        analyst. Default provider is yfinance's free
+#                        institutional-holders + volume snapshot; set
+#                        WHALE_WISDOM_API_KEY or UNUSUAL_WHALES_API_KEY
+#                        for a future paid client.
+#   - insider_trading  — Form 4 officer/director transactions analyst.
+#                        Default provider is yfinance's mirror of Yahoo
+#                        Finance insider data; set FINNHUB_API_KEY or
+#                        SEC_API_KEY for a future paid client.
+#   - simulation       — scenario / Monte Carlo price-path analyst (yfinance
+#                        6-month history → annualized vol → GBM percentiles
+#                        per horizon, plus a factor-impact breakdown)
+# Leave the list empty to keep behaviour identical to earlier scaffold
+# versions. If a role has no data on a given ticker, it still produces a
+# clearly-labelled "Data unavailable" section — never fabricated trades.
+custom_agents:
+  enabled: []
+  # Optional per-role provider hints, recorded on the run output for
+  # auditability. See live_with_custom_agents.yaml for examples.
+  providers: {}
+  # Simulation-only knobs. Ignored unless `simulation` is in `enabled`.
+  simulation:
+    # Forecast horizons. Supported: 1_week, 1_month, 3_months.
+    horizons: ["1_week", "1_month", "3_months"]
+    # Monte Carlo path count. 2000 is plenty for stable percentiles.
+    monte_carlo_paths: 2000
+    # "yfinance" → annualized vol from the last ~6 months of closes.
+    # "heuristic" → fixed 30% annualized vol (useful for stress runs
+    # or environments without internet).
+    volatility_source: "yfinance"
+    # Emit the per-factor availability/source breakdown. Disable to
+    # save a bit of LLM context; the structured JSON is unaffected.
+    include_factor_impacts: true
+    # Phase-0 hardening: seed handling.
+    #   ~ (null)        → draw fresh entropy each run; bands will vary
+    #                     across consecutive runs (expected variability).
+    #   "ticker_date"   → derive a stable seed from (ticker, trade_date)
+    #                     for reproducibility tied to inputs only.
+    #   <integer>       → fixed seed; reproducible but masks Monte Carlo
+    #                     variance — use sparingly.
+    random_seed: ticker_date
