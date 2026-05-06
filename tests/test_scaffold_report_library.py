@@ -315,13 +315,14 @@ def test_export_xlsx_writes_expected_sheets(
     rl.export_xlsx(records, dest, runs_dir=runs_dir)
     assert dest.exists() and dest.stat().st_size > 1000
     wb = openpyxl.load_workbook(dest, read_only=True)
-    assert wb.sheetnames == ["Summary", "Risks", "Files", "Runs"]
+    assert wb.sheetnames == ["Summary", "Risks", "Files", "Runs", "Provenance"]
     summary = wb["Summary"]
     headers = [c.value for c in next(summary.iter_rows(max_row=1))]
     for col in (
         "Run ID", "Ticker / Fund", "Mode", "Trade date", "Signal",
         "Confidence", "Provider", "Deep model", "Source CSV",
-        "Primary report", "Total size", "Kept",
+        "Primary report", "Kept",
+        "Schema version", "Data provenance",
     ):
         assert col in headers, col
     # Three rows of data.

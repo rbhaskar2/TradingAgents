@@ -390,7 +390,11 @@ def test_phase0_confidence_is_not_affected_by_verbose_prose():
     assert short_plan["confidence"] == verbose_plan["confidence"]
     # Components are deterministic and present.
     assert isinstance(short_plan["confidence_components"], list)
-    assert any("structured" in c for c in short_plan["confidence_components"])
+    # Phase 1: components are dicts; legacy substring lives in the notes.
+    legacy_notes = short_plan.get("confidence_components_legacy_notes") or []
+    assert any("structured" in note for note in legacy_notes)
+    names = {c["name"] for c in short_plan["confidence_components"] if isinstance(c, dict)}
+    assert "price_availability" in names and "risk_reward_validity" in names
 
 
 def test_phase0_confidence_rewards_structured_inputs():

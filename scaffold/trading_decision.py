@@ -44,10 +44,60 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
+
+# Phase 1 — pull in the shared provenance schema and holdings / event
+# helpers. The imports try the in-package path first, then the bare
+# ``scaffold.<module>`` path so we work from both ``cd scaffold``
+# layouts and full-package usage.
+try:
+    from provenance import (  # type: ignore[import-not-found]
+        DataProvenance,
+        PROVENANCE_SCHEMA_VERSION,
+        make_provenance,
+        unknown_provenance,
+    )
+    from holdings import (  # type: ignore[import-not-found]
+        DEFAULT_SECTOR_WEIGHT_CAP_PCT,
+        DEFAULT_TICKER_WEIGHT_CAP_PCT,
+        FIT_UNKNOWN,
+        Portfolio,
+        assess_portfolio_fit,
+        load_holdings_csv,
+    )
+    from event_calendar import (  # type: ignore[import-not-found]
+        EventCalendar,
+        build_calendar_from_dict,
+        unavailable_calendar,
+    )
+except ImportError:  # pragma: no cover — non-flat import path
+    from scaffold.provenance import (  # type: ignore[no-redef]
+        DataProvenance,
+        PROVENANCE_SCHEMA_VERSION,
+        make_provenance,
+        unknown_provenance,
+    )
+    from scaffold.holdings import (  # type: ignore[no-redef]
+        DEFAULT_SECTOR_WEIGHT_CAP_PCT,
+        DEFAULT_TICKER_WEIGHT_CAP_PCT,
+        FIT_UNKNOWN,
+        Portfolio,
+        assess_portfolio_fit,
+        load_holdings_csv,
+    )
+    from scaffold.event_calendar import (  # type: ignore[no-redef]
+        EventCalendar,
+        build_calendar_from_dict,
+        unavailable_calendar,
+    )
+
+# Bumped for Phase 1: confidence components are now structured records,
+# portfolio_fit / event_calendar / provenance fields are added, and
+# render_markdown_card emits a Confidence breakdown table.
+TRADE_PLAN_SCHEMA_VERSION = "trading-decision/v2"
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +165,34 @@ class DecisionConfig:
     # ``risk_reward_status="heuristic"`` and is demoted to Watchlist
     # unless this flag is True. Default: require structured R:R.
     allow_heuristic_rr_for_trade: bool = False
+    # ----- Phase 1 knobs -----
+    # Path to a holdings CSV. Empty = no holdings → portfolio_fit
+    # is reported as ``unknown`` (never silently zero).
+    portfolio_holdings_csv: str = ""
+    # Concentration thresholds (percent of portfolio).
+    ticker_weight_cap_pct: float = DEFAULT_TICKER_WEIGHT_CAP_PCT
+    sector_weight_cap_pct: float = DEFAULT_SECTOR_WEIGHT_CAP_PCT
+    # Days within ``as_of`` an event must fall to count as near-dated.
+    event_window_days: int = 7
+    # Penalty (in confidence points) when a near-date confirmed catalyst
+    # event is detected. Smaller penalty when only the calendar is
+    # unavailable (we don't know either way).
+    catalyst_near_event_penalty: int = 10
+    catalyst_unavailable_penalty: int = 3
+    # Penalty when portfolio_fit reports concentration_risk.
+    concentration_risk_penalty: int = 8
+    # Confidence component weights — exposed so tests / docs can verify
+    # the math. Each weight is the maximum (positive) magnitude that
+    # component can move confidence by. Weights are *advisory* — the
+    # actual scoring engine uses the per-component logic in
+    # ``_score_confidence_components``.
+    confidence_weight_signal_strength: int = 75
+    confidence_weight_data_freshness: int = 8
+    confidence_weight_agent_agreement: int = 7
+    confidence_weight_risk_reward: int = 10
+    confidence_weight_price_availability: int = 13
+    confidence_weight_catalyst_uncertainty: int = 10
+    confidence_weight_portfolio_fit: int = 8
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -518,6 +596,256 @@ def _aggregate_text(reports: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class ConfidenceComponent:
+    """One contributor to the final confidence score.
+
+    Phase 1 surfaces every component as a *structured* record (rather
+    than a free-form ``"+5: structured price"`` string) so reports can
+    render a Confidence Breakdown table and tests can assert the
+    arithmetic component-by-component.
+
+    * ``name`` — short identifier (e.g. ``signal_strength``).
+    * ``label`` — human-readable label.
+    * ``contribution`` — points added (or subtracted) to the running
+      score. Sum of these (clamped to [0,100]) yields the final score.
+    * ``max_weight`` — the maximum positive contribution this component
+      can make per ``DecisionConfig``. Helpful for normalising to a
+      "% of headroom" view in the UI.
+    * ``status`` — one of ``ok|partial|missing|penalty|unknown``.
+    * ``reason`` — short explanation. Never a function of text length.
+    """
+
+    name: str
+    label: str
+    contribution: int
+    max_weight: int
+    status: str
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _component(
+    name: str, label: str, contribution: int, max_weight: int,
+    status: str, reason: str,
+) -> ConfidenceComponent:
+    return ConfidenceComponent(
+        name=name, label=label, contribution=int(contribution),
+        max_weight=int(max_weight), status=status, reason=reason,
+    )
+
+
+def _score_confidence_components(
+    cfg: DecisionConfig,
+    signal: str,
+    decision: Any,
+    *,
+    structured_price: bool,
+    structured_rr: bool,
+    agreement: str,
+    freshness_status: str,
+    catalyst_status: str,
+    portfolio_fit_status: str,
+) -> tuple[int, list[ConfidenceComponent]]:
+    """Build a list of structured confidence components and a final 0-100 score.
+
+    ``catalyst_status`` ∈ ``{"ok_no_event", "near_event", "text_only", "unavailable"}``.
+    ``portfolio_fit_status`` ∈ ``{"ok", "concentration_risk", "new_position", "unknown"}``.
+    """
+    components: list[ConfidenceComponent] = []
+
+    # 1. Signal strength — base score per canonical label.
+    if signal == SIGNAL_AVOID:
+        components.append(_component(
+            "signal_strength", "Signal strength", 30,
+            cfg.confidence_weight_signal_strength,
+            "ok", "Signal=Avoid → confidence pinned at 30 (the label is the signal).",
+        ))
+        return 30, components
+    if signal in (SIGNAL_HOLD, SIGNAL_TRIM):
+        components.append(_component(
+            "signal_strength", "Signal strength", 40,
+            cfg.confidence_weight_signal_strength,
+            "ok", f"Signal={signal} → confidence pinned at 40 (advisory only).",
+        ))
+        return 40, components
+
+    base = {
+        SIGNAL_STRONG_BUY: cfg.confidence_strong_buy + 5,
+        SIGNAL_BUY: cfg.confidence_buy + 5,
+        SIGNAL_WATCHLIST: cfg.confidence_watchlist,
+    }.get(signal, 50)
+    components.append(_component(
+        "signal_strength", "Signal strength", base,
+        cfg.confidence_weight_signal_strength,
+        "ok", f"Base confidence for signal={signal}: {base}.",
+    ))
+
+    # 2. Structured decision payload (counts toward signal_strength
+    #    too, but tracked separately so the UI can show the bonus).
+    if isinstance(decision, dict) and decision.get("signal"):
+        components.append(_component(
+            "structured_decision", "Structured decision payload", 5, 5,
+            "ok", "+5: decision.signal field present.",
+        ))
+    else:
+        components.append(_component(
+            "structured_decision", "Structured decision payload", -3, 5,
+            "missing", "-3: signal extracted from text — no structured payload.",
+        ))
+
+    # 3. Price availability.
+    if structured_price:
+        components.append(_component(
+            "price_availability", "Price availability",
+            cfg.confidence_weight_price_availability // 2,
+            cfg.confidence_weight_price_availability,
+            "ok", "Reference price available from a structured source.",
+        ))
+    else:
+        components.append(_component(
+            "price_availability", "Price availability",
+            -cfg.confidence_weight_price_availability,
+            cfg.confidence_weight_price_availability,
+            "missing", "No structured reference price — sizing cannot be trusted.",
+        ))
+
+    # 4. Risk-reward validity.
+    if structured_rr:
+        components.append(_component(
+            "risk_reward_validity", "Risk/reward validity",
+            cfg.confidence_weight_risk_reward // 2,
+            cfg.confidence_weight_risk_reward,
+            "ok", "Entry/stop/target are structured (e.g. simulation bands).",
+        ))
+    else:
+        components.append(_component(
+            "risk_reward_validity", "Risk/reward validity",
+            -(cfg.confidence_weight_risk_reward // 2),
+            cfg.confidence_weight_risk_reward,
+            "partial", "Entry/stop/target derived from heuristic bracket.",
+        ))
+
+    # 5. Agent agreement.
+    if agreement == "agree":
+        components.append(_component(
+            "agent_agreement", "Agent agreement",
+            cfg.confidence_weight_agent_agreement,
+            cfg.confidence_weight_agent_agreement,
+            "ok", "Bull/bear and risk debates agree.",
+        ))
+    elif agreement == "disagree":
+        components.append(_component(
+            "agent_agreement", "Agent agreement", 0,
+            cfg.confidence_weight_agent_agreement,
+            "penalty", "Disagreement penalty applied later in risk gates.",
+        ))
+    elif agreement == "mixed":
+        components.append(_component(
+            "agent_agreement", "Agent agreement", 0,
+            cfg.confidence_weight_agent_agreement,
+            "partial", "Mixed-debate penalty applied later in risk gates.",
+        ))
+    else:
+        components.append(_component(
+            "agent_agreement", "Agent agreement", -2,
+            cfg.confidence_weight_agent_agreement,
+            "missing", "No debate states present to corroborate the call.",
+        ))
+
+    # 6. Data freshness.
+    if freshness_status == "fresh":
+        components.append(_component(
+            "data_freshness", "Data freshness",
+            cfg.confidence_weight_data_freshness // 2,
+            cfg.confidence_weight_data_freshness,
+            "ok", "Data is fresh (≤2 days).",
+        ))
+    elif freshness_status == "stale":
+        components.append(_component(
+            "data_freshness", "Data freshness", 0,
+            cfg.confidence_weight_data_freshness,
+            "penalty", "Stale-data penalty applied later in risk gates.",
+        ))
+    elif freshness_status == "unknown":
+        components.append(_component(
+            "data_freshness", "Data freshness", -3,
+            cfg.confidence_weight_data_freshness,
+            "unknown", "trade_date could not be parsed — freshness unknown.",
+        ))
+    else:
+        components.append(_component(
+            "data_freshness", "Data freshness", 0,
+            cfg.confidence_weight_data_freshness,
+            "ok", f"Freshness status: {freshness_status}.",
+        ))
+
+    # 7. Catalyst uncertainty — Phase 1 expands the buckets:
+    #    * confirmed near event → full penalty
+    #    * text-only mention (Phase-0 behaviour) → smaller penalty
+    #    * calendar unavailable → small "we don't know" penalty
+    #    * calendar present, no near event → no penalty
+    if catalyst_status == "near_event":
+        components.append(_component(
+            "catalyst_uncertainty", "Catalyst uncertainty",
+            -cfg.catalyst_near_event_penalty,
+            cfg.confidence_weight_catalyst_uncertainty,
+            "penalty", "Near-date confirmed catalyst event — outcome uncertain.",
+        ))
+    elif catalyst_status == "text_only":
+        components.append(_component(
+            "catalyst_uncertainty", "Catalyst uncertainty", -5,
+            cfg.confidence_weight_catalyst_uncertainty,
+            "partial", "Text-only catalyst mention (no confirmed date).",
+        ))
+    elif catalyst_status == "unavailable":
+        components.append(_component(
+            "catalyst_uncertainty", "Catalyst uncertainty",
+            -cfg.catalyst_unavailable_penalty,
+            cfg.confidence_weight_catalyst_uncertainty,
+            "unknown", "Event calendar unavailable — uncertainty cannot be ruled out.",
+        ))
+    else:  # ok_no_event
+        components.append(_component(
+            "catalyst_uncertainty", "Catalyst uncertainty", 0,
+            cfg.confidence_weight_catalyst_uncertainty,
+            "ok", "No near-date catalyst events on the calendar.",
+        ))
+
+    # 8. Portfolio fit.
+    if portfolio_fit_status == "concentration_risk":
+        components.append(_component(
+            "portfolio_fit", "Portfolio fit",
+            -cfg.concentration_risk_penalty,
+            cfg.confidence_weight_portfolio_fit,
+            "penalty", "Holding/sector concentration above configured cap.",
+        ))
+    elif portfolio_fit_status == "ok":
+        components.append(_component(
+            "portfolio_fit", "Portfolio fit", 2,
+            cfg.confidence_weight_portfolio_fit,
+            "ok", "Existing position is within concentration caps.",
+        ))
+    elif portfolio_fit_status == "new_position":
+        components.append(_component(
+            "portfolio_fit", "Portfolio fit", 0,
+            cfg.confidence_weight_portfolio_fit,
+            "ok", "Ticker not currently held — adds diversification.",
+        ))
+    else:  # unknown
+        components.append(_component(
+            "portfolio_fit", "Portfolio fit", 0,
+            cfg.confidence_weight_portfolio_fit,
+            "unknown", "No holdings provided — portfolio fit unknown.",
+        ))
+
+    score = sum(c.contribution for c in components)
+    final = max(0, min(100, score))
+    return final, components
+
+
 def _score_confidence(
     cfg: DecisionConfig,
     signal: str,
@@ -662,6 +990,22 @@ def run_backtest(_plan: dict[str, Any], _history: Any = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _redact_config(d: dict[str, Any]) -> dict[str, Any]:
+    """Redact private filesystem paths from a config dict before output.
+
+    Phase-1 invariant: ``portfolio_holdings_csv`` is a user filesystem
+    path. Even though we already refuse to load holdings from inside
+    the repo, the *path itself* should never be embedded in JSON or
+    Markdown that lands in the report library — a future user might
+    publish a report and accidentally leak the location of their
+    private holdings file.
+    """
+    out = dict(d)
+    if out.get("portfolio_holdings_csv"):
+        out["portfolio_holdings_csv"] = "<redacted>"
+    return out
+
+
 def build_trade_plan(
     *,
     ticker: str,
@@ -674,6 +1018,9 @@ def build_trade_plan(
     current_price: float | None = None,
     config: DecisionConfig | None = None,
     run_date: date | None = None,
+    portfolio: Portfolio | None = None,
+    events: dict[str, Any] | EventCalendar | None = None,
+    provenance: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Construct a structured trade plan dict from agent run outputs.
 
@@ -784,19 +1131,57 @@ def build_trade_plan(
                         rr_components_structured = True
                     break
 
+    # --- Phase 1: portfolio holdings + portfolio_fit assessment ---
+    #
+    # ``portfolio`` is the loaded Portfolio (from a holdings CSV); when
+    # not passed in we attempt to load from the configured CSV path.
+    # If neither is available we get back a Portfolio with no holdings
+    # and assess_portfolio_fit returns ``status="unknown"`` — never a
+    # silent zero.
+    pf_loaded = portfolio
+    if pf_loaded is None and cfg.portfolio_holdings_csv:
+        pf_loaded = load_holdings_csv(cfg.portfolio_holdings_csv)
+    portfolio_fit = assess_portfolio_fit(
+        ticker, pf_loaded,
+        ticker_weight_cap_pct=cfg.ticker_weight_cap_pct,
+        sector_weight_cap_pct=cfg.sector_weight_cap_pct,
+    )
+
+    # --- Phase 1: event calendar awareness ---
+    if isinstance(events, EventCalendar):
+        cal = events
+    elif isinstance(events, dict):
+        cal = build_calendar_from_dict(
+            ticker, trade_date, events, window_days=cfg.event_window_days,
+        )
+    else:
+        cal = unavailable_calendar(
+            ticker, trade_date, window_days=cfg.event_window_days,
+        )
+
+    # Translate calendar + text catalysts into a discrete catalyst status.
+    if cal.has_open_event_window:
+        catalyst_status = "near_event"
+    elif cal.status == "ok":
+        catalyst_status = "ok_no_event"
+    elif catalysts or risk_flags:
+        catalyst_status = "text_only"
+    else:
+        catalyst_status = "unavailable"
+
     # --- Confidence built from STRUCTURED components only ---
-    # Catalyst uncertainty: we treat any catalyst flag (earnings, FDA,
-    # FOMC, etc.) plus any explicit risk flag as introducing material
-    # outcome uncertainty.
-    catalyst_uncertain = bool(catalysts) or bool(risk_flags)
-    initial_conf, conf_notes = _score_confidence(
-        cfg, sig, reports, decision,
+    initial_conf, conf_components = _score_confidence_components(
+        cfg, sig, decision,
         structured_price=(cur is not None and price_source != "none"),
         structured_rr=rr_components_structured,
         agreement=agreement,
         freshness_status=str(freshness.get("status", "unknown")),
-        catalyst_uncertainty=catalyst_uncertain,
+        catalyst_status=catalyst_status,
+        portfolio_fit_status=portfolio_fit["status"],
     )
+    # Backward-compat: keep the legacy text-bullet rendering of
+    # confidence reasons, derived from the structured components.
+    conf_notes = [f"{c.label}: {c.contribution:+d} ({c.reason})" for c in conf_components]
 
     inp = _RiskInputs(
         signal=sig,
@@ -840,7 +1225,47 @@ def build_trade_plan(
         td = run_date or date.today()
     follow_up = (td + timedelta(days=cfg.follow_up_days)).isoformat()
 
+    # ----- Phase 1: provenance pre-existing input feeds -----
+    # We never fabricate a provider timestamp. ``provenance`` may be
+    # supplied by the caller per logical input; for any feed that we
+    # *implicitly* used (alpaca, simulation, etc.) without explicit
+    # provenance, we record an "unknown" entry so the consumer can see
+    # that the feed was *touched* but not *attested*.
+    prov_table: dict[str, dict[str, Any]] = {}
+    explicit = provenance or {}
+    for key, val in explicit.items():
+        if isinstance(val, DataProvenance):
+            prov_table[key] = val.to_dict()
+        elif isinstance(val, dict):
+            prov_table[key] = dict(val)
+    if "price" not in prov_table:
+        if price_source == "alpaca":
+            prov_table["price"] = unknown_provenance(
+                "alpaca",
+                requested_symbol=ticker,
+                notes=["price echoed from alpaca payload; no vendor timestamp surfaced"],
+            ).to_dict()
+        elif price_source == "simulation":
+            prov_table["price"] = unknown_provenance(
+                "simulation",
+                requested_symbol=ticker,
+                notes=["price echoed from simulation inputs.last_price"],
+            ).to_dict()
+        elif price_source == "caller":
+            prov_table["price"] = unknown_provenance(
+                "caller",
+                requested_symbol=ticker,
+                notes=["price supplied by caller; vendor timestamp unknown"],
+            ).to_dict()
+        else:
+            prov_table["price"] = unknown_provenance(
+                "none",
+                requested_symbol=ticker,
+                error="no structured price source available",
+            ).to_dict()
+
     plan: dict[str, Any] = {
+        "schema_version": TRADE_PLAN_SCHEMA_VERSION,
         "ticker": ticker,
         "trade_date": trade_date,
         "as_of": (run_date or date.today()).isoformat(),
@@ -848,20 +1273,16 @@ def build_trade_plan(
         "reference_price_source": price_source,
         "signal": sig,
         "confidence": conf,
-        "confidence_components": conf_notes,
+        "confidence_components": [c.to_dict() for c in conf_components],
+        "confidence_components_legacy_notes": conf_notes,
         "rationale": rationale,
         "catalyst_summary": catalysts,
+        "catalyst_status": catalyst_status,
         "risk_flags": risk_flags,
         "data_freshness": freshness,
         "agent_agreement": {"label": agreement, "notes": agreement_notes},
-        "portfolio_fit": {
-            # Placeholders — wired so a future portfolio-context layer can
-            # fill them in without changing the schema.
-            "current_weight_pct": None,
-            "target_weight_pct": None,
-            "sector_concentration_pct": None,
-            "correlation_to_holdings": None,
-        },
+        "portfolio_fit": portfolio_fit,
+        "event_calendar": cal.to_dict(),
         "entry_zone": list(entry_zone) if entry_zone else None,
         "stop_level": stop,
         "target_zone": list(target) if target else None,
@@ -872,7 +1293,22 @@ def build_trade_plan(
         "follow_up_date": follow_up,
         "status": status,
         "risk_manager_notes": gate_notes,
-        "config": cfg.as_dict(),
+        "config": _redact_config(cfg.as_dict()),
+        "data_provenance": prov_table,
+        "holdings_summary": (
+            {
+                "schema_version": pf_loaded.schema_version,
+                "source_label": pf_loaded.source_label,
+                "row_count": len(pf_loaded.holdings),
+                "total_value": pf_loaded.total_value,
+                # Sector weights only — we never echo individual ticker
+                # holdings into the trade-plan JSON to avoid leaking the
+                # user's portfolio composition into the report library.
+                "sector_weights": pf_loaded.sector_weights,
+            }
+            if pf_loaded is not None and pf_loaded.holdings
+            else {"source_label": "no holdings provided", "row_count": 0}
+        ),
         "backtest": _backtest_stub(),
         "disclaimer": DISCLAIMER,
         # Intentionally last so jq-style consumers see the warning even
@@ -893,6 +1329,9 @@ def decision_from_run_payload(
     config: DecisionConfig | None = None,
     current_price: float | None = None,
     run_date: date | None = None,
+    portfolio: Portfolio | None = None,
+    events: dict[str, Any] | EventCalendar | None = None,
+    provenance: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build a trade plan from a ``scaffold/run.py`` JSON payload.
 
@@ -910,6 +1349,9 @@ def decision_from_run_payload(
         current_price=current_price,
         config=config,
         run_date=run_date,
+        portfolio=portfolio,
+        events=events if events is not None else payload.get("events"),
+        provenance=provenance if provenance is not None else payload.get("provenance"),
     )
 
 
@@ -990,6 +1432,80 @@ def render_markdown_card(plan: dict[str, Any]) -> str:
         lines.append("**Risk manager notes:**")
         for n in notes:
             lines.append(f"- {n}")
+        lines.append("")
+
+    # ----- Phase 1: confidence breakdown -----
+    components = plan.get("confidence_components") or []
+    if components and isinstance(components[0], dict):
+        lines.append("**Confidence breakdown:**")
+        lines.append("")
+        lines.append("| Component | Contribution | Status | Reason |")
+        lines.append("|---|---:|---|---|")
+        for c in components:
+            lines.append(
+                f"| {c.get('label', c.get('name', '?'))} "
+                f"| `{int(c.get('contribution', 0)):+d}` "
+                f"| `{c.get('status', '?')}` "
+                f"| {c.get('reason', '')} |"
+            )
+        lines.append("")
+
+    # ----- Phase 1: portfolio fit -----
+    pfit = plan.get("portfolio_fit") or {}
+    if isinstance(pfit, dict) and pfit.get("status"):
+        lines.append("**Portfolio fit:**")
+        lines.append("")
+        lines.append(
+            f"- Status: `{pfit.get('status')}` "
+            f"&nbsp; Sector: `{pfit.get('sector', 'unknown')}` "
+            f"&nbsp; Current weight: "
+            f"`{pfit.get('current_weight_pct') if pfit.get('current_weight_pct') is not None else 'n/a'}%` "
+            f"&nbsp; Sector weight: "
+            f"`{pfit.get('sector_weight_pct') if pfit.get('sector_weight_pct') is not None else 'n/a'}%` "
+        )
+        for f in pfit.get("flags") or []:
+            lines.append(f"- ⚠ {f}")
+        for n in pfit.get("notes") or []:
+            lines.append(f"- _{n}_")
+        lines.append("")
+
+    # ----- Phase 1: event calendar -----
+    cal = plan.get("event_calendar") or {}
+    if isinstance(cal, dict) and cal.get("status"):
+        lines.append("**Event calendar:**")
+        lines.append("")
+        lines.append(
+            f"- Status: `{cal.get('status')}` "
+            f"&nbsp; Window: `{cal.get('window_days')}d` "
+            f"&nbsp; Open event window: `{cal.get('has_open_event_window')}`"
+        )
+        for e in cal.get("near_dated") or []:
+            lines.append(
+                f"- Near-date: `{e.get('kind')}` on `{e.get('event_date', 'unknown')}` "
+                f"({e.get('date_status', 'unknown')}) — {e.get('note', '')}"
+            )
+        for n in cal.get("notes") or []:
+            lines.append(f"- _{n}_")
+        lines.append("")
+
+    # ----- Phase 1: data provenance -----
+    prov = plan.get("data_provenance") or {}
+    if isinstance(prov, dict) and prov:
+        lines.append("**Data provenance:**")
+        lines.append("")
+        lines.append("| Feed | Provider | Symbol | As-of | Status | Notes |")
+        lines.append("|---|---|---|---|---|---|")
+        for feed, p in prov.items():
+            if not isinstance(p, dict):
+                continue
+            lines.append(
+                f"| `{feed}` "
+                f"| `{p.get('provider', '?')}` "
+                f"| `{p.get('actual_symbol') or p.get('requested_symbol') or '?'}` "
+                f"| `{p.get('timestamp') or 'unknown'}` "
+                f"| `{p.get('timestamp_status', 'unknown')}` "
+                f"| {p.get('error') or p.get('fallback_reason') or ''} |"
+            )
         lines.append("")
 
     bt = plan.get("backtest") or {}

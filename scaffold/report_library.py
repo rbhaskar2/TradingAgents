@@ -120,6 +120,14 @@ class RunRecord:
     total_size: int = 0                         # bytes
     kept: bool = False                          # user-marked
     notes: list[str] = field(default_factory=list)
+    # Phase 1: schema version of the JSON payload that produced this
+    # record (e.g. "trading-decision/v2", "options-analyzer/v1") and
+    # a short provenance string for the primary feed (e.g. "yfinance",
+    # "alpaca/unknown_ts"). Both are best-effort strings — the report
+    # library is downstream of the analyzers and only echoes what the
+    # JSON sidecar declared.
+    schema_version: str | None = None
+    provenance_summary: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -354,6 +362,20 @@ def _build_record_from_files(
             summary = payload.get("summary") or {}
             if isinstance(summary, dict):
                 rec.fund_name = summary.get("plan_name") or summary.get("title")
+        # Phase 1: schema_version + provenance summary.
+        sv = payload.get("schema") or payload.get("schema_version")
+        if isinstance(sv, str):
+            rec.schema_version = sv
+        td_block = payload.get("trading_decision")
+        if isinstance(td_block, dict):
+            rec.schema_version = rec.schema_version or td_block.get("schema_version")
+            prov = td_block.get("data_provenance") or {}
+            price_prov = prov.get("price") if isinstance(prov, dict) else None
+            if isinstance(price_prov, dict):
+                rec.provenance_summary = (
+                    f"{price_prov.get('provider', 'unknown')}/"
+                    f"{price_prov.get('timestamp_status', 'unknown')}"
+                )
 
     # Trade plan sidecar: when present, prefer its richer fields.
     if trade_plan_path is not None:
@@ -373,6 +395,17 @@ def _build_record_from_files(
                 rec.bearish = list(tp.get("risk_flags") or [])[:8]
             if not rec.rationale:
                 rec.rationale = list(tp.get("rationale") or [])[:8]
+            # Phase 1: prefer the trade plan's schema_version + provenance.
+            if isinstance(tp.get("schema_version"), str):
+                rec.schema_version = tp["schema_version"]
+            prov = tp.get("data_provenance")
+            if isinstance(prov, dict):
+                price_prov = prov.get("price")
+                if isinstance(price_prov, dict):
+                    rec.provenance_summary = (
+                        f"{price_prov.get('provider', 'unknown')}/"
+                        f"{price_prov.get('timestamp_status', 'unknown')}"
+                    )
 
     # Runtime: prefer web-job metadata if this run was launched by the
     # web UI; otherwise infer from filename stamp + mtime range.
@@ -775,7 +808,9 @@ SUMMARY_HEADERS = [
     "Created (UTC)", "Started (UTC)", "Ended (UTC)", "Duration (s)",
     "Status", "Signal", "Confidence", "Trade status",
     "Provider", "Deep model", "Quick model", "Depth",
-    "Source CSV", "Primary report", "Total size", "Kept",
+    "Source CSV", "Primary report", "Total size (bytes)", "Kept",
+    # Phase 1 — typed schema/provenance columns.
+    "Schema version", "Data provenance",
 ]
 
 RISK_HEADERS = [
@@ -794,16 +829,82 @@ RUNS_HEADERS = [
 ]
 
 
+def _excel_date(value: Any) -> Any:
+    """Coerce a value to a ``datetime.date`` for Excel.
+
+    Phase 1 typed-export hardening: dates were previously written as
+    raw ISO strings, so workbook consumers had to re-parse them. We
+    now emit a real ``date`` object for ``YYYY-MM-DD`` strings and
+    ``None`` for anything we can't parse. Mixed text/date columns
+    confuse spreadsheet sorts — we never write a half-typed column.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date() if value.time() == datetime.min.time() else value
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _excel_datetime(value: Any) -> Any:
+    """Coerce an ISO 8601 UTC string to a naive ``datetime``.
+
+    Excel stores datetimes without explicit tz info; we strip it so
+    cell-level type stays ``datetime`` rather than text. ``None`` for
+    unparseable input — the cell will be blank with no type drift.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if not isinstance(value, str):
+        return None
+    dt = _parse_iso(value)
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=None)
+
+
+def _excel_number(value: Any) -> Any:
+    """Coerce a value to ``float`` for Excel; ``None`` if not numeric."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        # Reject NaN / inf — Excel can store these but Python readers
+        # often choke. We prefer a blank cell.
+        if f != f or f in (float("inf"), float("-inf")):
+            return None
+        return f
+    try:
+        return float(str(value).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
 def export_xlsx(
     records: list[RunRecord], dest_path: Path, *, runs_dir: Path | None = None,
 ) -> Path:
     """Write a multi-sheet Excel workbook combining ``records``.
 
     Sheets:
-      * Summary — one row per run, key insight columns.
+      * Summary — one row per run, key insight columns. Phase 1: dates
+        are real ``date``/``datetime`` cells; numerics (duration,
+        confidence, total size) are real numbers; paths are strings.
       * Risks — bullish / bearish / rationale bullets per run.
       * Files — every artifact the run produced.
       * Runs — created/started/ended/duration for runtime auditing.
+      * Provenance — schema_version + data-provenance summary per run.
     """
     try:
         import openpyxl
@@ -820,7 +921,25 @@ def export_xlsx(
     header_font = Font(color="FFFFFFFF", bold=True)
     wrap = Alignment(wrap_text=True, vertical="top")
 
-    def _write_sheet(title: str, headers: list[str], rows: list[list[Any]]):
+    # Mapping of header → number_format string for typed columns. Dates
+    # render as ISO; durations/sizes get integer format; confidence
+    # is a one-decimal float so the spreadsheet displays "62.0" rather
+    # than "62" (clarity that this is a 0-100 score, not a count).
+    DATE_FMT = "yyyy-mm-dd"
+    DATETIME_FMT = "yyyy-mm-dd hh:mm:ss"
+    NUMBER_FMT_INT = "#,##0"
+    NUMBER_FMT_DEC = "0.0"
+    NUMBER_FMT_BYTES = "#,##0"
+
+    def _apply_format(cell: Any, fmt: str | None) -> None:
+        if fmt:
+            cell.number_format = fmt
+
+    def _write_sheet(
+        title: str, headers: list[str], rows: list[list[Any]],
+        formats: dict[int, str] | None = None,
+    ) -> None:
+        formats = formats or {}
         if title in wb.sheetnames:
             ws = wb[title]
         elif title == "Summary":
@@ -836,12 +955,14 @@ def export_xlsx(
         for row in rows:
             ws.append(row)
             for col_idx, _ in enumerate(headers, start=1):
-                ws.cell(row=ws.max_row, column=col_idx).alignment = wrap
-        # Reasonable default column widths
+                cell = ws.cell(row=ws.max_row, column=col_idx)
+                cell.alignment = wrap
+                _apply_format(cell, formats.get(col_idx))
         widths = {
             1: 26, 2: 14, 3: 18, 4: 14, 5: 12, 6: 22, 7: 22, 8: 22,
             9: 12, 10: 12, 11: 10, 12: 11, 13: 12, 14: 12, 15: 18,
             16: 18, 17: 10, 18: 26, 19: 32, 20: 12, 21: 6,
+            22: 24, 23: 24,
         }
         for idx, width in widths.items():
             if idx <= len(headers):
@@ -849,23 +970,36 @@ def export_xlsx(
                     openpyxl.utils.get_column_letter(idx)].width = width
         ws.freeze_panes = "A2"
 
-    summary_rows = []
-    risk_rows = []
-    files_rows = []
-    runs_rows = []
+    summary_rows: list[list[Any]] = []
+    risk_rows: list[list[Any]] = []
+    files_rows: list[list[Any]] = []
+    runs_rows: list[list[Any]] = []
     for r in records:
         label = r.ticker or r.fund_name or "—"
         summary_rows.append([
-            r.run_id, r.kind, label, r.mode or "", r.trade_date or "",
-            r.created_at or "", r.started_at or "", r.ended_at or "",
-            r.duration_seconds if r.duration_seconds is not None else "",
-            r.status or "", r.signal or "",
-            (f"{r.confidence:.1f}" if r.confidence is not None else ""),
-            r.trade_status or "",
-            r.provider or "", r.deep_model or "", r.quick_model or "",
-            r.depth or "",
-            r.csv_filename or "", r.primary_path or "",
-            _human_size(r.total_size), "yes" if r.kept else "",
+            r.run_id,                                      # 1 str
+            r.kind,                                        # 2 str
+            label,                                         # 3 str
+            r.mode or "",                                  # 4 str
+            _excel_date(r.trade_date),                     # 5 date
+            _excel_datetime(r.created_at),                 # 6 datetime
+            _excel_datetime(r.started_at),                 # 7 datetime
+            _excel_datetime(r.ended_at),                   # 8 datetime
+            _excel_number(r.duration_seconds),             # 9 number
+            r.status or "",                                # 10 str
+            r.signal or "",                                # 11 str
+            _excel_number(r.confidence),                   # 12 number
+            r.trade_status or "",                          # 13 str
+            r.provider or "",                              # 14 str
+            r.deep_model or "",                            # 15 str
+            r.quick_model or "",                           # 16 str
+            r.depth or "",                                 # 17 str
+            r.csv_filename or "",                          # 18 str
+            r.primary_path or "",                          # 19 str (path)
+            _excel_number(r.total_size),                   # 20 number (bytes)
+            bool(r.kept),                                  # 21 bool
+            r.schema_version or "",                        # 22 str
+            r.provenance_summary or "",                    # 23 str
         ])
         risk_rows.append([
             r.run_id, label,
@@ -875,21 +1009,52 @@ def export_xlsx(
         for entry in r.files:
             files_rows.append([
                 r.run_id, label, entry["name"], entry.get("ext", ""),
-                _human_size(entry.get("size", 0)),
-                entry.get("mtime", ""), entry["rel"],
+                _excel_number(entry.get("size", 0)),
+                _excel_datetime(entry.get("mtime", "")), entry["rel"],
             ])
         runs_rows.append([
-            r.run_id, r.created_at or "", r.started_at or "",
-            r.ended_at or "",
-            r.duration_seconds if r.duration_seconds is not None else "",
+            r.run_id,
+            _excel_datetime(r.created_at),
+            _excel_datetime(r.started_at),
+            _excel_datetime(r.ended_at),
+            _excel_number(r.duration_seconds),
             r.status or "", r.mode or "", r.provider or "",
             r.deep_model or "", r.quick_model or "",
         ])
 
-    _write_sheet("Summary", SUMMARY_HEADERS, summary_rows)
+    summary_formats = {
+        5: DATE_FMT,
+        6: DATETIME_FMT, 7: DATETIME_FMT, 8: DATETIME_FMT,
+        9: NUMBER_FMT_INT,
+        12: NUMBER_FMT_DEC,
+        20: NUMBER_FMT_BYTES,
+    }
+    files_formats = {
+        5: NUMBER_FMT_BYTES,
+        6: DATETIME_FMT,
+    }
+    runs_formats = {
+        2: DATETIME_FMT, 3: DATETIME_FMT, 4: DATETIME_FMT,
+        5: NUMBER_FMT_INT,
+    }
+
+    _write_sheet("Summary", SUMMARY_HEADERS, summary_rows, summary_formats)
     _write_sheet("Risks", RISK_HEADERS, risk_rows)
-    _write_sheet("Files", FILES_HEADERS, files_rows)
-    _write_sheet("Runs", RUNS_HEADERS, runs_rows)
+    _write_sheet("Files", FILES_HEADERS, files_rows, files_formats)
+    _write_sheet("Runs", RUNS_HEADERS, runs_rows, runs_formats)
+
+    # Phase 1: dedicated provenance sheet so analysts can pivot the
+    # workbook on schema/provider drift directly.
+    prov_headers = [
+        "Run ID", "Ticker / Fund", "Schema version",
+        "Provenance (provider/timestamp_status)",
+    ]
+    prov_rows = [
+        [r.run_id, r.ticker or r.fund_name or "—",
+         r.schema_version or "", r.provenance_summary or ""]
+        for r in records
+    ]
+    _write_sheet("Provenance", prov_headers, prov_rows)
 
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
