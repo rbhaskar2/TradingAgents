@@ -27,6 +27,60 @@
 
 # TradingAgents: Multi-Agents LLM Financial Trading Framework
 
+## Current unified branch: `unified-institutional-app`
+
+This branch consolidates every feature track into one app. It is the recommended
+working branch for the local research scaffold. Hard guarantees are unchanged:
+loopback-only UI, **no order placement**, no secrets in commits.
+
+```bash
+# 1. setup (Mac / Linux, repo root)
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+cp .env.example .env          # then fill in keys via the manager below
+
+# 2. preflight (deps, env, Ollama, yfinance)
+python3 scaffold/run_one_go.py preflight
+
+# 3. local browser UI (loopback, no order placement)
+python3 scaffold/run_one_go.py ui                       # http://127.0.0.1:8765/
+#  → Settings tab has "API keys" and "Data sources" panels.
+
+# 4. API keys — never paste secrets on the CLI
+python3 scaffold/run_one_go.py keys list
+python3 scaffold/run_one_go.py keys check
+python3 scaffold/run_one_go.py keys set OPENAI_API_KEY  # prompts via getpass
+python3 scaffold/run_one_go.py keys unset OPENAI_API_KEY
+
+# 5. single / multi / portfolio runs
+python3 scaffold/run_one_go.py single  --ticker NVDA --trade-date 2026-05-06
+python3 scaffold/run_one_go.py multi   --tickers NVDA,AAPL,MSFT --trade-date 2026-05-06
+python3 scaffold/run_one_go.py portfolio --csv path/to/portfolio.csv
+
+# 6. deterministic, no-LLM modes
+python3 scaffold/run_one_go.py options          --ticker SPY     # read-only options analyzer
+python3 scaffold/run_one_go.py retirement-funds --csv path/to/funds.csv
+python3 scaffold/run_one_go.py retirement                        # curated preset
+
+# 7. report library — list / Excel export / clean
+python3 scaffold/run_one_go.py reports list
+python3 scaffold/run_one_go.py reports export --out reports.xlsx
+python3 scaffold/run_one_go.py reports clean
+
+# 8. scaffold offline tests
+python3 scaffold/run_one_go.py test
+```
+
+### Phase-3 institutional controls (read-only research toggles)
+
+Phase-3 modules (backtest, TCA, liquidity, risk, audit, readiness) are wired into
+the agent graph and exposed through the `single` / `multi` / `portfolio` runs.
+They are read-only by construction (no order placement, no broker writes). To
+enable / tune them, set the relevant `PHASE3_*` env vars in `.env` (see
+`.env.example` and `SECURITY.md` for the full list and guarantees) — there are
+no separate CLI subcommands; the controls activate automatically when the env
+vars are present.
+
 ## Phase 0 model-risk notes (read this first)
 
 This project is **research / educational software** that orchestrates LLM

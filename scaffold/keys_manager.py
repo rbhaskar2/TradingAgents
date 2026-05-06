@@ -19,7 +19,7 @@ Hard rules (do not relax — preserved by tests):
   * Preserve unrelated lines: comments, blank lines, and other env vars
     are kept in original order. We only update the value of the env var
     being set, or append a new line if it did not exist before.
-  * No subprocesses, no ``shell=True``, no network.
+  * No subprocesses, no shell invocations, no network.
 
 Public surface used by the CLI / web UI:
 
