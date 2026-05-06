@@ -2370,6 +2370,28 @@ LIBRARY_HTML = """<!doctype html>
   <div id=\"libStatus\" class=\"libstatus\" hidden></div>
   <div id=\"libTable\" class=\"libtable\"><p class=\"hint\">Loading…</p></div>
 </section>
+<section class=\"card\">
+  <h2>Signal store &amp; exports
+    <button class=\"link\" id=\"libExportsRefresh\">Refresh</button>
+  </h2>
+  <p class=\"hint\">
+    The signal store records every BUY/HOLD/SELL signal emitted by the
+    trading-decision layer. <strong>Sync</strong> imports any new
+    reports from <code>scaffold/runs/</code>, refreshes the canonical
+    exports under <code>scaffold/runs/exports/</code>, and (optionally)
+    runs the read-only forward-return backtest. Mark an export with a
+    sibling <code>&lt;name&gt;.keep</code> file to protect it from
+    overwrite.
+  </p>
+  <div class=\"libtoolbar\">
+    <button type=\"button\" id=\"libSyncBtn\">Sync signals &amp; exports</button>
+    <label class=\"libfilter\">
+      <input type=\"checkbox\" id=\"libSyncBacktest\"> Also run backtest
+    </label>
+    <span id=\"libLastSync\" class=\"hint\"></span>
+  </div>
+  <div id=\"libExports\" class=\"libtable\"><p class=\"hint\">Loading…</p></div>
+</section>
 </main>
 
 <footer>
@@ -2578,12 +2600,100 @@ async function cleanAction(scope) {
   }
 }
 
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  return fmtSize(n);
+}
+
+function fmtTs(s) {
+  if (!s) return '—';
+  return s.replace('T', ' ').replace('Z', ' UTC');
+}
+
+async function loadExports() {
+  const ex = $('#libExports');
+  if (!ex) return;
+  ex.innerHTML = '<p class=\"hint\">Loading…</p>';
+  try {
+    const r = await fetch('/api/signals/exports');
+    if (!r.ok) throw new Error('http ' + r.status);
+    const data = await r.json();
+    const last = data.last_sync;
+    if (last && last.timestamp) {
+      $('#libLastSync').textContent =
+        'last sync ' + fmtTs(last.timestamp) +
+        ' · imported=' + (last.imported || 0) +
+        ' · total=' + (last.total_signals || 0);
+    } else {
+      $('#libLastSync').textContent = 'never synced';
+    }
+    const rows = data.exports || [];
+    if (rows.length === 0) {
+      ex.innerHTML = '<p class=\"hint\">No exports configured.</p>';
+      return;
+    }
+    let html = ['<table class=\"libt\"><thead><tr>',
+      '<th>File</th><th>Status</th><th>Size</th>',
+      '<th>Modified</th><th>Protected</th><th></th></tr></thead><tbody>'];
+    for (const row of rows) {
+      const link = row.exists
+        ? `<a href=\"/api/signals/exports/${encodeURIComponent(row.name)}\">download</a>`
+        : '';
+      html.push('<tr>',
+        `<td>${row.name}</td>`,
+        `<td>${row.exists ? 'present' : '<span class=\"hint\">not generated yet</span>'}</td>`,
+        `<td>${fmtBytes(row.size)}</td>`,
+        `<td>${fmtTs(row.modified)}</td>`,
+        `<td>${row.kept ? '★ kept' : ''}</td>`,
+        `<td>${link}</td>`,
+        '</tr>');
+    }
+    html.push('</tbody></table>');
+    html.push('<p class=\"hint\">dir: <code>' +
+              (data.exports_dir || '') + '</code></p>');
+    ex.innerHTML = html.join('');
+  } catch (e) {
+    ex.innerHTML = '<p class=\"hint err\">Failed to load exports: ' +
+                   (e && e.message) + '</p>';
+  }
+}
+
+async function syncSignals() {
+  const btn = $('#libSyncBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+  setStatus('Syncing signals & exports…', '');
+  try {
+    const body = {};
+    const bt = $('#libSyncBacktest');
+    if (bt && bt.checked) body.run_backtest = true;
+    const data = await postJson('/api/signals/sync', body);
+    const r = data.result || {};
+    const errs = (r.errors || []).length;
+    setStatus(
+      'Sync done: imported ' + (r.imported || 0) +
+      ' · total ' + (r.total_signals || 0) +
+      ' · exports ' + ((r.written || []).length) +
+      ' · protected ' + ((r.protected || []).length) +
+      ' · errors ' + errs,
+      errs ? 'err' : 'ok',
+    );
+    await loadExports();
+  } catch (e) {
+    setStatus('Sync failed: ' + (e && e.message), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Sync signals & exports'; }
+  }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   $('#libRefresh').addEventListener('click', loadLibrary);
   $('#libFilter').addEventListener('input', renderTable);
   $('#libKeepBtn').addEventListener('click', () => keepSelected(true));
   $('#libUnkeepBtn').addEventListener('click', () => keepSelected(false));
   $('#libDeleteBtn').addEventListener('click', deleteSelected);
+  if ($('#libSyncBtn')) $('#libSyncBtn').addEventListener('click', syncSignals);
+  if ($('#libExportsRefresh')) $('#libExportsRefresh').addEventListener('click', loadExports);
+  if ($('#libExports')) loadExports();
   $('#libExportBtn').addEventListener('click', () => {
     const rels = selectedRels();
     if (!rels.length) { setStatus('Nothing selected.', 'err'); return; }
@@ -3384,6 +3494,71 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
                                 {"error": str(exc)})
             return
+        if path == "/api/signals/exports":
+            try:
+                import signal_sync as sync_mod  # type: ignore[import-not-found]
+                exports = sync_mod.list_exports(
+                    sync_mod.resolve_exports_dir(runs_dir=RUNS_DIR)
+                )
+                last = sync_mod.read_last_sync(
+                    sync_mod.resolve_exports_dir(runs_dir=RUNS_DIR)
+                )
+                self._send_json(HTTPStatus.OK, {
+                    "exports": exports,
+                    "exports_dir": str(
+                        sync_mod.resolve_exports_dir(runs_dir=RUNS_DIR)
+                    ),
+                    "last_sync": last,
+                })
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            return
+        # Stream a standard export file by name (signals.csv,
+        # signals.xlsx, backtest_summary.csv, backtest_summary.xlsx).
+        if path.startswith("/api/signals/exports/"):
+            try:
+                import signal_sync as sync_mod  # type: ignore[import-not-found]
+                allowed = {
+                    sync_mod.EXPORT_SIGNALS_CSV: "text/csv",
+                    sync_mod.EXPORT_SIGNALS_XLSX: (
+                        "application/vnd.openxmlformats-officedocument."
+                        "spreadsheetml.sheet"
+                    ),
+                    sync_mod.EXPORT_BACKTEST_SUMMARY_CSV: "text/csv",
+                    sync_mod.EXPORT_BACKTEST_SUMMARY_XLSX: (
+                        "application/vnd.openxmlformats-officedocument."
+                        "spreadsheetml.sheet"
+                    ),
+                    sync_mod.EXPORT_LAST_SYNC: "application/json",
+                }
+                fname = path[len("/api/signals/exports/"):]
+                if fname not in allowed:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "unknown export"})
+                    return
+                exports_dir = sync_mod.resolve_exports_dir(runs_dir=RUNS_DIR)
+                p = exports_dir / fname
+                # Defense in depth — exports_dir is trusted, but make
+                # sure the resolved path stays within it.
+                p_resolved = p.resolve()
+                if exports_dir.resolve() not in p_resolved.parents \
+                        and p_resolved != (exports_dir.resolve() / fname):
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"error": "path escape"})
+                    return
+                if not p_resolved.exists() or not p_resolved.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"error": "export not generated yet"})
+                    return
+                self._send_bytes(
+                    HTTPStatus.OK, p_resolved.read_bytes(),
+                    allowed[fname], filename=fname,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+            return
         if path == "/api/signals/export.csv":
             try:
                 import signal_store as ss  # type: ignore[import-not-found]
@@ -3761,6 +3936,66 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST,
                                 {"error": "scope must be unkept|uploads|logs"})
                 return
+
+        if path == "/api/signals/sync":
+            payload = self._read_json_body() or {}
+            try:
+                import signal_sync as sync_mod  # type: ignore[import-not-found]
+            except ImportError as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": f"signal_sync import: {exc}"})
+                return
+            try:
+                saved = user_settings.load_settings()
+                opts = sync_mod.options_from_settings(saved)
+
+                def _flag(name: str, default: bool) -> bool:
+                    v = payload.get(name)
+                    return bool(v) if v is not None else default
+
+                do_import = _flag("do_import", opts.auto_import_reports)
+                do_export = _flag("do_export", opts.auto_export_signals)
+                run_backtest = _flag(
+                    "run_backtest", opts.auto_backtest_after_import,
+                )
+                benchmark = (
+                    None if payload.get("no_benchmark")
+                    else (payload.get("benchmark") or opts.benchmark)
+                )
+                horizons_raw = payload.get("horizons") or list(opts.horizons)
+                try:
+                    horizons = [int(h) for h in horizons_raw if int(h) > 0]
+                except (TypeError, ValueError):
+                    horizons = list(opts.horizons)
+                try:
+                    tca_bps = float(
+                        payload.get("tca_bps")
+                        if payload.get("tca_bps") is not None
+                        else opts.tca_bps
+                    )
+                except (TypeError, ValueError):
+                    tca_bps = opts.tca_bps
+
+                result = sync_mod.sync(
+                    runs_dir=RUNS_DIR,
+                    do_import=do_import,
+                    do_export=do_export,
+                    run_backtest=run_backtest,
+                    benchmark=benchmark,
+                    horizons=horizons,
+                    tca_bps=tca_bps,
+                    replace=bool(payload.get("replace")),
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR,
+                                {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {
+                "ok": True,
+                "result": result.to_dict(),
+                "exports": sync_mod.list_exports(result.exports_dir),
+            })
+            return
 
         if path in ("/api/signals/import", "/api/signals/backtest"):
             payload = self._read_json_body() or {}

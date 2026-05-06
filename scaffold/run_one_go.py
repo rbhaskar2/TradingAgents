@@ -775,12 +775,108 @@ def cmd_signals(args: argparse.Namespace) -> int:
     """
     sys.path.insert(0, str(SCAFFOLD))
     import signal_store as ss  # type: ignore[import-not-found]
+    import signal_sync as sync_mod  # type: ignore[import-not-found]
 
     db_path = (
         Path(args.db).expanduser().resolve() if getattr(args, "db", None)
         else ss.default_db_path()
     )
     sub = args.signals_command
+
+    # ``sync`` does its own DB open/close — handle it before opening the
+    # shared connection below.
+    if sub == "sync":
+        runs_dir = (
+            Path(args.runs_dir).expanduser().resolve()
+            if getattr(args, "runs_dir", None) else SCAFFOLD / "runs"
+        )
+        exports_dir = (
+            Path(args.exports_dir).expanduser().resolve()
+            if getattr(args, "exports_dir", None) else None
+        )
+        # Settings drive defaults, but explicit CLI flags win.
+        saved = user_settings.load_settings()
+        opts = sync_mod.options_from_settings(saved)
+
+        do_import = opts.auto_import_reports
+        do_export = opts.auto_export_signals
+        run_backtest = opts.auto_backtest_after_import
+        if getattr(args, "no_import", False):
+            do_import = False
+        if getattr(args, "no_export", False):
+            do_export = False
+        if getattr(args, "no_backtest", False):
+            run_backtest = False
+        if getattr(args, "with_backtest", False):
+            run_backtest = True
+
+        benchmark = (
+            None if getattr(args, "no_benchmark", False)
+            else (getattr(args, "benchmark", None) or opts.benchmark)
+        )
+        horizons = (
+            tuple(int(h) for h in args.horizons)
+            if getattr(args, "horizons", None) else opts.horizons
+        )
+        try:
+            tca_bps = float(getattr(args, "tca_bps", None) or opts.tca_bps)
+        except (TypeError, ValueError):
+            tca_bps = opts.tca_bps
+
+        price_lookup = None
+        bench_lookup = None
+        if getattr(args, "prices_json", None):
+            blob = json.loads(
+                Path(args.prices_json).expanduser().read_text(encoding="utf-8")
+            )
+
+            def _lookup(t: str):
+                return blob.get(t)
+            price_lookup = _lookup
+            bench_lookup = _lookup
+
+        result = sync_mod.sync(
+            runs_dir=runs_dir,
+            exports_dir=exports_dir,
+            db_path=db_path,
+            do_import=do_import,
+            do_export=do_export,
+            run_backtest=run_backtest,
+            benchmark=benchmark,
+            horizons=horizons,
+            tca_bps=tca_bps,
+            price_lookup=price_lookup,
+            benchmark_lookup=bench_lookup,
+            replace=bool(getattr(args, "replace", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(result.to_dict(), indent=2, default=str))
+        else:
+            print(
+                f"[signals] sync: imported={result.imported} "
+                f"skipped={result.skipped_imports} "
+                f"total={result.total_signals} "
+                f"exports={len(result.written)} "
+                f"protected={len(result.protected)} "
+                f"errors={len(result.errors)}"
+            )
+            print(f"[signals] runs_dir   : {result.runs_dir}")
+            print(f"[signals] exports_dir: {result.exports_dir}")
+            print(f"[signals] db         : {result.db_path}")
+            for w in result.written:
+                print(f"[signals]   wrote {w}")
+            for kept in result.protected:
+                print(f"[signals]   kept (protected) {kept}")
+            for err in result.errors:
+                print(f"[signals]   ! {err}", file=sys.stderr)
+            if result.backtest_ran:
+                print(
+                    f"[signals] backtest: signals_used="
+                    f"{result.backtest_signals_used} "
+                    f"missing_price={result.backtest_skipped_missing_price}"
+                )
+        return 0 if not result.errors else 0
+
     conn = ss.open_db(db_path)
     try:
         if sub == "list":
@@ -1235,6 +1331,66 @@ def build_parser() -> argparse.ArgumentParser:
     sig_export.add_argument(
         "--out", required=True,
         help="Destination path (.csv or .xlsx).",
+    )
+
+    sig_sync = sig_sub.add_parser(
+        "sync",
+        help="One-shot import + export (+ optional backtest). "
+             "Defaults are driven by saved settings; any flag overrides them.",
+    )
+    sig_sync.add_argument(
+        "--runs-dir", default=None,
+        help="Where to discover reports. Default: scaffold/runs.",
+    )
+    sig_sync.add_argument(
+        "--exports-dir", default=None,
+        help="Where to write signals.csv/xlsx and backtest_summary.*. "
+             "Default: scaffold/runs/exports (or $TRADINGAGENTS_EXPORTS_DIR).",
+    )
+    sig_sync.add_argument(
+        "--no-import", action="store_true",
+        help="Skip the import-reports step (export-only sync).",
+    )
+    sig_sync.add_argument(
+        "--no-export", action="store_true",
+        help="Skip writing the standard exports.",
+    )
+    sig_sync.add_argument(
+        "--with-backtest", action="store_true",
+        help="Force the backtest pass on, regardless of saved settings.",
+    )
+    sig_sync.add_argument(
+        "--no-backtest", action="store_true",
+        help="Force the backtest pass off, regardless of saved settings.",
+    )
+    sig_sync.add_argument(
+        "--benchmark", default=None,
+        help="Benchmark ticker for relative returns. Default: SPY (from settings).",
+    )
+    sig_sync.add_argument(
+        "--no-benchmark", action="store_true",
+        help="Skip benchmark-relative computation.",
+    )
+    sig_sync.add_argument(
+        "--horizons", nargs="*", default=None,
+        help="Horizons in trading rows. Default: 1 5 20 60 (from settings).",
+    )
+    sig_sync.add_argument(
+        "--tca-bps", type=float, default=None,
+        help="Round-trip transaction cost in bps. Default: from settings.",
+    )
+    sig_sync.add_argument(
+        "--prices-json", default=None,
+        help="Optional path to a JSON file of {ticker: {date: close}}; "
+             "used instead of yfinance when offline / for tests.",
+    )
+    sig_sync.add_argument(
+        "--replace", action="store_true",
+        help="Update existing signal rows in place instead of skipping.",
+    )
+    sig_sync.add_argument(
+        "--json", action="store_true",
+        help="Emit the SyncResult as JSON instead of a human summary.",
     )
 
     p_pre = sub.add_parser(

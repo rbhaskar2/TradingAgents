@@ -862,6 +862,19 @@ def run(
                 "skipped Markdown report",
                 file=sys.stderr,
             )
+
+    # End-of-run auto-sync: import any new trade-plan / payload JSONs
+    # into the signal store and refresh standard exports under
+    # ``scaffold/runs/exports``. Settings drive whether each step runs;
+    # any failure is logged and never tanks the analyst run that just
+    # completed.
+    try:
+        from signal_sync import auto_sync_after_run as _auto_sync  # noqa: E402
+
+        _auto_sync(spec.output_dir)
+    except Exception as exc:  # noqa: BLE001 — sync is best-effort
+        print(f"[scaffold] signal auto-sync failed: {exc!r}", file=sys.stderr)
+
     return rc
 
 
