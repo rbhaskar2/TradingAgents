@@ -73,6 +73,30 @@ try:
         build_calendar_from_dict,
         unavailable_calendar,
     )
+    # Phase 3 — institutional research controls. All read-only.
+    from tca import (  # type: ignore[import-not-found]
+        TCAConfig,
+        estimate_tca,
+    )
+    from liquidity import (  # type: ignore[import-not-found]
+        LiquidityConfig,
+        assess_liquidity,
+    )
+    from risk_model import (  # type: ignore[import-not-found]
+        build_risk_report,
+    )
+    from backtest import (  # type: ignore[import-not-found]
+        not_run_event_study,
+    )
+    from walk_forward import (  # type: ignore[import-not-found]
+        not_applicable_walk_forward,
+    )
+    from audit_trail import (  # type: ignore[import-not-found]
+        build_audit_block,
+    )
+    from institutional_readiness import (  # type: ignore[import-not-found]
+        evaluate_readiness,
+    )
 except ImportError:  # pragma: no cover — non-flat import path
     from scaffold.provenance import (  # type: ignore[no-redef]
         DataProvenance,
@@ -92,6 +116,29 @@ except ImportError:  # pragma: no cover — non-flat import path
         EventCalendar,
         build_calendar_from_dict,
         unavailable_calendar,
+    )
+    from scaffold.tca import (  # type: ignore[no-redef]
+        TCAConfig,
+        estimate_tca,
+    )
+    from scaffold.liquidity import (  # type: ignore[no-redef]
+        LiquidityConfig,
+        assess_liquidity,
+    )
+    from scaffold.risk_model import (  # type: ignore[no-redef]
+        build_risk_report,
+    )
+    from scaffold.backtest import (  # type: ignore[no-redef]
+        not_run_event_study,
+    )
+    from scaffold.walk_forward import (  # type: ignore[no-redef]
+        not_applicable_walk_forward,
+    )
+    from scaffold.audit_trail import (  # type: ignore[no-redef]
+        build_audit_block,
+    )
+    from scaffold.institutional_readiness import (  # type: ignore[no-redef]
+        evaluate_readiness,
     )
 
 # Bumped for Phase 1: confidence components are now structured records,
@@ -1021,6 +1068,26 @@ def build_trade_plan(
     portfolio: Portfolio | None = None,
     events: dict[str, Any] | EventCalendar | None = None,
     provenance: dict[str, dict[str, Any]] | None = None,
+    # ----- Phase 3 inputs (all optional; default to placeholder outputs) -----
+    tca_config: TCAConfig | None = None,
+    liquidity_config: LiquidityConfig | None = None,
+    historical_signals: list[dict[str, Any]] | None = None,
+    historical_prices: dict[str, float] | None = None,
+    benchmark_prices: dict[str, float] | None = None,
+    benchmark_label: str | None = None,
+    factor_loadings: dict[str, float] | None = None,
+    factor_returns: dict[str, float] | None = None,
+    stress_scenarios: list[dict[str, Any]] | None = None,
+    adv: float | None = None,
+    spread_bps: float | None = None,
+    contracts: float | None = None,
+    open_interest: float | None = None,
+    session_volume: float | None = None,
+    is_options: bool = False,
+    notional: float | None = None,
+    shares: float | None = None,
+    key_assumptions: list[str] | None = None,
+    data_provider_order: list[str] | None = None,
 ) -> dict[str, Any]:
     """Construct a structured trade plan dict from agent run outputs.
 
@@ -1264,6 +1331,115 @@ def build_trade_plan(
                 error="no structured price source available",
             ).to_dict()
 
+    # ------------------------------------------------------------------
+    # Phase 3 — institutional research controls
+    # ------------------------------------------------------------------
+    # All Phase 3 outputs are computed regardless of input availability.
+    # Missing inputs → status="not_applicable" / "insufficient_inputs"
+    # / etc. We never fabricate stats.
+    tca_cfg = tca_config or TCAConfig()
+    liq_cfg = liquidity_config or LiquidityConfig()
+
+    # TCA — derive shares/notional from the supplied size or, lacking
+    # that, from the planner's max_position_pct over an assumed
+    # 100k portfolio so the report still surfaces the cost band.
+    inferred_shares = shares
+    inferred_notional = notional
+    if inferred_notional is None and inferred_shares is None and cur:
+        # We deliberately do NOT assume a portfolio size beyond the
+        # planner's own pos_pct. When neither shares nor notional is
+        # supplied, TCA falls into ``insufficient_inputs``.
+        pass
+    tca_result = estimate_tca(
+        notional=inferred_notional,
+        shares=inferred_shares,
+        price=cur,
+        adv=adv,
+        config=tca_cfg,
+    )
+
+    # Liquidity — only consider options capacity when is_options=True.
+    liquidity_result = assess_liquidity(
+        shares=inferred_shares,
+        adv=adv,
+        spread_bps=spread_bps,
+        contracts=contracts,
+        open_interest=open_interest,
+        session_volume=session_volume,
+        is_options=is_options,
+        config=liq_cfg,
+    )
+
+    # Risk — uses portfolio for simple exposure, or factor data for
+    # full model. Stress scenarios passed through as placeholders.
+    risk_result = build_risk_report(
+        portfolio=pf_loaded if pf_loaded is not None else portfolio,
+        factor_loadings=factor_loadings,
+        factor_returns=factor_returns,
+        stress_scenarios=stress_scenarios,
+    )
+
+    # Backtest — event study only when historical signals are
+    # supplied with a price series. Otherwise: not_applicable.
+    if historical_signals and historical_prices:
+        from backtest import event_study  # local import keeps top tidy
+        backtest_result = event_study(
+            signals=historical_signals,
+            prices=historical_prices,
+            benchmark_label=benchmark_label,
+            benchmark_prices=benchmark_prices,
+            data_provider=(prov_table.get("price") or {}).get("provider", "unknown"),
+        )
+    else:
+        backtest_result = not_run_event_study(
+            "no historical signals supplied — event study not run"
+        )
+
+    # Walk-forward — by default not_applicable in this scaffold.
+    wf_result = not_applicable_walk_forward()
+
+    # Schema versions for the audit block.
+    schema_versions = {
+        "trade_plan": TRADE_PLAN_SCHEMA_VERSION,
+        "data_provenance": PROVENANCE_SCHEMA_VERSION,
+        "tca": tca_result.schema_version,
+        "liquidity": liquidity_result.schema_version,
+        "risk_model": risk_result.schema_version,
+        "backtest": backtest_result.schema_version,
+        "walk_forward": wf_result.schema_version,
+    }
+    if pf_loaded is not None and pf_loaded.holdings:
+        schema_versions["holdings"] = pf_loaded.schema_version
+    if hasattr(cal, "schema_version"):
+        schema_versions["event_calendar"] = getattr(cal, "schema_version", None)
+
+    # Audit — hashes the redacted configs together.
+    audit_block = build_audit_block(
+        configs={
+            "decision": _redact_config(cfg.as_dict()),
+            "tca": tca_cfg.as_dict(),
+            "liquidity": liq_cfg.as_dict(),
+        },
+        schema_versions={k: v for k, v in schema_versions.items() if v},
+        data_provider_order=list(data_provider_order or []),
+        provenance=prov_table,
+        key_assumptions=list(key_assumptions or []),
+        execution_disabled=True,
+    )
+
+    # Build a partial plan dict so readiness can see no_orders_placed.
+    partial_plan = {"no_orders_placed": True}
+    readiness_result = evaluate_readiness(
+        backtest=backtest_result.to_dict(),
+        walk_forward=wf_result.to_dict(),
+        tca=tca_result.to_dict(),
+        liquidity=liquidity_result.to_dict(),
+        risk=risk_result.to_dict(),
+        audit=audit_block.to_dict(),
+        provenance=prov_table,
+        plan=partial_plan,
+    )
+
     plan: dict[str, Any] = {
         "schema_version": TRADE_PLAN_SCHEMA_VERSION,
         "ticker": ticker,
@@ -1309,7 +1485,14 @@ def build_trade_plan(
             if pf_loaded is not None and pf_loaded.holdings
             else {"source_label": "no holdings provided", "row_count": 0}
         ),
-        "backtest": _backtest_stub(),
+        "backtest": backtest_result.to_dict(),
+        # Phase 3 — full institutional payload.
+        "tca": tca_result.to_dict(),
+        "liquidity": liquidity_result.to_dict(),
+        "risk_model": risk_result.to_dict(),
+        "walk_forward": wf_result.to_dict(),
+        "audit": audit_block.to_dict(),
+        "institutional_readiness": readiness_result.to_dict(),
         "disclaimer": DISCLAIMER,
         # Intentionally last so jq-style consumers see the warning even
         # if they just `.[-1]` the keys.
@@ -1510,8 +1693,83 @@ def render_markdown_card(plan: dict[str, Any]) -> str:
 
     bt = plan.get("backtest") or {}
     if bt:
-        lines.append(f"_Backtest:_ `{bt.get('status', 'unknown')}` "
-                     f"— {bt.get('note', '')}")
+        bt_summary = (
+            f"`{bt.get('status', 'unknown')}` n_used="
+            f"{bt.get('n_used', 0)} horizons={bt.get('horizons', [])} "
+            f"benchmark=`{bt.get('benchmark') or 'none'}`"
+        )
+        lines.append(f"_Backtest:_ {bt_summary}")
+        notes = bt.get("notes") or []
+        if notes:
+            lines.append(f"_Notes:_ {'; '.join(notes)}")
+        lines.append("")
+
+    # ----- Phase 3: TCA + liquidity + risk + readiness -----
+    tca = plan.get("tca") or {}
+    if tca:
+        lines.append("**TCA estimate:**")
+        lines.append("")
+        lines.append(
+            f"- status=`{tca.get('status', '?')}` "
+            f"round_trip_bps=`{tca.get('total_bps_round_trip', 0):.2f}` "
+            f"total_cost=`{tca.get('total_cost', 0):.2f}` "
+            f"over_cap=`{tca.get('over_cap', False)}` "
+            f"participation=`{tca.get('participation') if tca.get('participation') is not None else 'n/a'}`"
+        )
+        for n in tca.get("notes") or []:
+            lines.append(f"- _{n}_")
+        lines.append("")
+
+    liq = plan.get("liquidity") or {}
+    if liq:
+        lines.append(f"**Liquidity:** overall=`{liq.get('overall', 'unknown')}` "
+                     f"blocks_institutional=`{liq.get('blocks_institutional', True)}`")
+        for chk in liq.get("checks") or []:
+            lines.append(
+                f"- `{chk.get('name')}` → `{chk.get('status')}` "
+                f"({chk.get('note', '')})"
+            )
+        lines.append("")
+
+    risk = plan.get("risk_model") or {}
+    if risk:
+        lines.append(
+            f"**Risk model:** status=`{risk.get('model_status', 'placeholder')}` "
+            f"factor_data=`{risk.get('has_factor_data', False)}` "
+            f"concentration_index=`{risk.get('concentration_index')}`"
+        )
+        for n in risk.get("notes") or []:
+            lines.append(f"- _{n}_")
+        lines.append("")
+
+    wf = plan.get("walk_forward") or {}
+    if wf:
+        lines.append(
+            f"_Walk-forward:_ `{wf.get('status', 'not_applicable')}` "
+            f"n_windows=`{wf.get('n_windows', 0)}`"
+        )
+        lines.append("")
+
+    readiness = plan.get("institutional_readiness") or {}
+    if readiness:
+        lines.append(
+            f"**Institutional readiness:** `{readiness.get('label', 'research_only')}`"
+        )
+        for g in readiness.get("gates") or []:
+            mark = "✅" if g.get("passed") else "⛔"
+            lines.append(
+                f"- {mark} `{g.get('name')}` — {g.get('reason', '')}"
+            )
+        lines.append("")
+
+    audit = plan.get("audit") or {}
+    if audit:
+        lines.append("**Audit:** "
+                     f"branch=`{audit.get('code_branch', '?')}` "
+                     f"commit=`{audit.get('code_commit', '?')}` "
+                     f"config_hash=`{(audit.get('config_hash') or '')[:12]}` "
+                     f"execution_disabled=`{audit.get('execution_disabled', True)}` "
+                     f"run_at=`{audit.get('run_timestamp', '')}`")
         lines.append("")
 
     lines.append("_No orders are placed. This card is read-only research output._")

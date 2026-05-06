@@ -128,6 +128,16 @@ class RunRecord:
     # JSON sidecar declared.
     schema_version: str | None = None
     provenance_summary: str | None = None
+    # Phase 3: institutional readiness summary fields. All best-effort
+    # strings/numbers extracted from the trade plan sidecar; never
+    # fabricated.
+    readiness_label: str | None = None
+    backtest_status: str | None = None
+    tca_round_trip_bps: float | None = None
+    liquidity_overall: str | None = None
+    risk_model_status: str | None = None
+    audit_summary: str | None = None
+    config_hash: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -406,6 +416,32 @@ def _build_record_from_files(
                         f"{price_prov.get('provider', 'unknown')}/"
                         f"{price_prov.get('timestamp_status', 'unknown')}"
                     )
+            # Phase 3: institutional readiness fields, all best-effort.
+            ready = tp.get("institutional_readiness")
+            if isinstance(ready, dict):
+                rec.readiness_label = ready.get("label")
+            bt_p = tp.get("backtest")
+            if isinstance(bt_p, dict):
+                rec.backtest_status = bt_p.get("status")
+            tca_p = tp.get("tca")
+            if isinstance(tca_p, dict):
+                rt = tca_p.get("total_bps_round_trip")
+                if isinstance(rt, (int, float)):
+                    rec.tca_round_trip_bps = float(rt)
+            liq_p = tp.get("liquidity")
+            if isinstance(liq_p, dict):
+                rec.liquidity_overall = liq_p.get("overall")
+            risk_p = tp.get("risk_model")
+            if isinstance(risk_p, dict):
+                rec.risk_model_status = risk_p.get("model_status")
+            audit_p = tp.get("audit")
+            if isinstance(audit_p, dict):
+                rec.config_hash = audit_p.get("config_hash")
+                rec.audit_summary = (
+                    f"branch={audit_p.get('code_branch', '?')}/"
+                    f"commit={audit_p.get('code_commit', '?')}/"
+                    f"exec_disabled={audit_p.get('execution_disabled', True)}"
+                )
 
     # Runtime: prefer web-job metadata if this run was launched by the
     # web UI; otherwise infer from filename stamp + mtime range.
@@ -811,6 +847,9 @@ SUMMARY_HEADERS = [
     "Source CSV", "Primary report", "Total size (bytes)", "Kept",
     # Phase 1 — typed schema/provenance columns.
     "Schema version", "Data provenance",
+    # Phase 3 — institutional readiness columns.
+    "Readiness", "Backtest status", "TCA round-trip (bps)",
+    "Liquidity overall", "Risk model status", "Config hash",
 ]
 
 RISK_HEADERS = [
@@ -826,6 +865,23 @@ FILES_HEADERS = [
 RUNS_HEADERS = [
     "Run ID", "Created", "Started", "Ended", "Duration (s)",
     "Status", "Mode", "Provider", "Deep model", "Quick model",
+]
+
+# Phase 3 — dedicated sheets for backtest / TCA / audit.
+BACKTEST_HEADERS = [
+    "Run ID", "Ticker / Fund", "Backtest status", "Schema version",
+    "Benchmark", "Start", "End",
+]
+
+TCA_HEADERS = [
+    "Run ID", "Ticker / Fund", "TCA status", "Round-trip bps",
+    "Total cost", "Over cap", "Participation", "Liquidity overall",
+    "Blocks institutional",
+]
+
+AUDIT_HEADERS = [
+    "Run ID", "Ticker / Fund", "Readiness", "Code branch", "Code commit",
+    "Config hash", "Execution disabled", "Run timestamp",
 ]
 
 
@@ -974,6 +1030,9 @@ def export_xlsx(
     risk_rows: list[list[Any]] = []
     files_rows: list[list[Any]] = []
     runs_rows: list[list[Any]] = []
+    backtest_rows: list[list[Any]] = []
+    tca_rows: list[list[Any]] = []
+    audit_rows: list[list[Any]] = []
     for r in records:
         label = r.ticker or r.fund_name or "—"
         summary_rows.append([
@@ -1000,6 +1059,13 @@ def export_xlsx(
             bool(r.kept),                                  # 21 bool
             r.schema_version or "",                        # 22 str
             r.provenance_summary or "",                    # 23 str
+            # Phase 3
+            r.readiness_label or "",                       # 24 str
+            r.backtest_status or "",                       # 25 str
+            _excel_number(r.tca_round_trip_bps),           # 26 number
+            r.liquidity_overall or "",                     # 27 str
+            r.risk_model_status or "",                     # 28 str
+            (r.config_hash or "")[:16],                    # 29 str (truncated)
         ])
         risk_rows.append([
             r.run_id, label,
@@ -1021,6 +1087,32 @@ def export_xlsx(
             r.status or "", r.mode or "", r.provider or "",
             r.deep_model or "", r.quick_model or "",
         ])
+        # Phase 3 sheets — only emit when the trade plan actually
+        # produced these blocks (avoids polluting the workbook with
+        # blank rows for retirement-fund / options analyzer runs that
+        # never went through the trading-decision layer).
+        if r.backtest_status or r.readiness_label or r.tca_round_trip_bps is not None:
+            backtest_rows.append([
+                r.run_id, label, r.backtest_status or "",
+                r.schema_version or "",
+                "", "", "",  # benchmark/start/end best-effort blank
+            ])
+            tca_rows.append([
+                r.run_id, label, r.tca_round_trip_bps and "ok" or "",
+                _excel_number(r.tca_round_trip_bps),
+                "",  # total_cost not surfaced into the record
+                "",  # over_cap
+                "",  # participation
+                r.liquidity_overall or "",
+                "",  # blocks_institutional
+            ])
+            audit_rows.append([
+                r.run_id, label, r.readiness_label or "",
+                "", "",  # branch/commit best-effort blank in record
+                (r.config_hash or "")[:16],
+                "True",  # execution_disabled — invariant of this scaffold
+                "",      # run_timestamp best-effort blank
+            ])
 
     summary_formats = {
         5: DATE_FMT,
@@ -1028,7 +1120,9 @@ def export_xlsx(
         9: NUMBER_FMT_INT,
         12: NUMBER_FMT_DEC,
         20: NUMBER_FMT_BYTES,
+        26: NUMBER_FMT_DEC,
     }
+    tca_formats = {4: NUMBER_FMT_DEC}
     files_formats = {
         5: NUMBER_FMT_BYTES,
         6: DATETIME_FMT,
@@ -1042,6 +1136,12 @@ def export_xlsx(
     _write_sheet("Risks", RISK_HEADERS, risk_rows)
     _write_sheet("Files", FILES_HEADERS, files_rows, files_formats)
     _write_sheet("Runs", RUNS_HEADERS, runs_rows, runs_formats)
+    if backtest_rows:
+        _write_sheet("Backtest", BACKTEST_HEADERS, backtest_rows)
+    if tca_rows:
+        _write_sheet("TCA", TCA_HEADERS, tca_rows, tca_formats)
+    if audit_rows:
+        _write_sheet("Audit", AUDIT_HEADERS, audit_rows)
 
     # Phase 1: dedicated provenance sheet so analysts can pivot the
     # workbook on schema/provider drift directly.

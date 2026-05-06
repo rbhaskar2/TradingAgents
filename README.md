@@ -190,6 +190,135 @@ The Phase-1 invariants are exercised by
 provenance, holdings, event calendar, confidence decomposition, typed
 Excel export, and the no-live-trading guarantee).
 
+## Institutional research controls (Phase 3)
+
+Phase 3 hardening (branch `phase3-institutional-controls`) adds the
+schema and deterministic math an institutional reader would expect to
+find next to a research recommendation: a backtesting framework, a
+walk-forward scaffold, a transaction-cost / slippage model,
+liquidity / capacity checks, a risk-model placeholder, an audit
+trail, and a final readiness gate. **None of this introduces order
+placement** — the codebase remains read-only research, every
+trade plan still asserts `no_orders_placed=True`, and the new
+audit block records `execution_disabled=True` as an invariant.
+
+- **Backtesting framework — `scaffold/backtest.py`.** Two modes:
+  *event study* (forward returns at horizons 1/5/20 trading rows
+  after each historical signal) and *strategy stub* (rule callable
+  → equity curve with optional per-fill costs). Outputs declare
+  `schema_version`, `assumptions`, `benchmark`, `start_date`,
+  `end_date`, and `data_provider`. **No fabricated stats** —
+  missing inputs surface as `not_applicable` /
+  `insufficient_data`.
+- **Walk-forward scaffolding — `scaffold/walk_forward.py`.** Defines
+  `WalkForwardWindow`, `WalkForwardReport`, and a deterministic
+  `rolling_windows(...)` generator. Because the scaffold does not
+  train models, the trade plan attaches a
+  `walk_forward.status="not_applicable"` payload by default —
+  structured for future use.
+- **Transaction-cost + slippage model — `scaffold/tca.py`.**
+  Configurable `commission_bps`, `spread_bps`, `slippage_bps`,
+  `participation_cap`, plus an overage penalty for participation
+  above cap. Inputs: notional or shares (with price), and ADV.
+  Reports one-side and round-trip bps and absolute cost. Status
+  `insufficient_inputs` when notional/price are missing — never
+  fabricates.
+- **Liquidity / capacity checks — `scaffold/liquidity.py`.** Three
+  sub-checks (`adv_participation`, `spread_penalty`,
+  `options_capacity` for options) compose into a
+  `LiquidityReport.overall ∈ {ok|warn|block|unknown}`. Missing
+  inputs report `unknown` and **block institutional readiness** —
+  we do not pretend missing data is safe.
+- **Risk-model scaffolding — `scaffold/risk_model.py`.** Stable
+  schema for `factor_exposures`, `sector_exposures`,
+  `concentration_index` (Herfindahl on sector weights),
+  `var_95` / `var_99`, and `stress_scenarios`. Status:
+  `placeholder` (default) → `simple_exposure` (sector aggregation
+  from a holdings CSV) → `full` (only when both `factor_loadings`
+  and `factor_returns` are supplied). We never claim a full risk
+  model without factor data.
+- **Audit trail — `scaffold/audit_trail.py`.** Every trade plan
+  carries an `audit` block with `code_branch`, `code_commit`,
+  `code_dirty`, `schema_versions`, `config_hash` (SHA-256 over
+  redacted configs, stable across dict ordering),
+  `data_provider_order`, `data_freshness` (per-feed), a
+  `run_timestamp`, `key_assumptions`, and the
+  `execution_disabled=True` invariant. Secrets (`*_api_key`,
+  `*_token`, `*_secret`, `*_password`, `*_credential` …) and
+  `$HOME`-rooted paths are redacted before hashing or echoing.
+- **Institutional readiness gate —
+  `scaffold/institutional_readiness.py`.** Aggregates the Phase-3
+  payloads into a single label:
+  `research_only` (default), `needs_backtest`, `needs_data`,
+  `risk_review_required`, `paper_trade_only`, or
+  `institutional_ready_candidate`. The promotion to
+  `institutional_ready_candidate` requires *all* of: backtest
+  status `ok` with non-zero used signals, TCA `ok` and within
+  participation cap, liquidity overall ∈ `{ok, warn}` and not
+  blocking, risk model status `full`, no stale feeds, and the
+  `no_orders_placed`/`execution_disabled` contract intact. Even
+  this label is a research candidate — not a green-light to
+  trade.
+- **Report library and Excel export.** `scaffold/report_library.py`
+  surfaces six new columns on the Summary sheet (`Readiness`,
+  `Backtest status`, `TCA round-trip (bps)`, `Liquidity overall`,
+  `Risk model status`, `Config hash`) and adds dedicated
+  `Backtest`, `TCA`, and `Audit` worksheets when at least one run
+  produced a Phase-3 payload.
+- **Markdown card.** The trade-plan card now renders TCA estimate,
+  Liquidity status, Risk model status, Walk-forward status,
+  Institutional readiness with per-gate ✅/⛔ marks, and a one-line
+  Audit summary (branch / commit / config hash / execution
+  disabled / run timestamp).
+
+What is **not** in scope (Phase 3 limitations):
+
+- No bundled live factor model — `risk_model.model_status="full"`
+  requires the caller to supply `factor_loadings` and
+  `factor_returns`. The default is `placeholder`.
+- No survivorship-bias correction in the event study — results
+  assume the supplied tickers were investable at the supplied
+  dates.
+- No multi-day VWAP scheduling, no latency / queue-position
+  modelling, no borrow / financing for shorts in the TCA model.
+- No bundled benchmark price feed — supply `benchmark_prices` and
+  `benchmark_label` to populate the benchmark columns.
+- No real broker integration. Order-placement symbols
+  (`submit_order`, `place_order`, `OrderRequest`, …) are checked
+  to be absent from every Phase-3 module by the test suite.
+
+How to run Phase 3 from a trade plan:
+
+```python
+from scaffold.trading_decision import build_trade_plan
+
+plan = build_trade_plan(
+    ticker="AAPL", trade_date="2026-05-06", current_price=200.0,
+    # TCA / liquidity inputs
+    notional=100_000, shares=500, adv=2_000_000, spread_bps=8,
+    # Optional event-study inputs
+    historical_signals=[{"date": "2024-01-02", "direction": "buy"}],
+    historical_prices={"2024-01-02": 100.0, "2024-01-03": 101.0},
+    # Optional risk model promotion to "full"
+    factor_loadings={"momentum": 0.5}, factor_returns={"momentum": 0.01},
+)
+print(plan["institutional_readiness"]["label"])
+```
+
+To run only the Phase-3 tests:
+
+```bash
+python -m pytest tests/test_phase3_institutional_controls.py -q
+```
+
+The Phase-3 invariants are exercised by
+`tests/test_phase3_institutional_controls.py` (53 tests covering TCA
+math and slippage, ADV participation, liquidity blocking, risk-model
+states, event-study determinism, walk-forward OOS invariant, audit
+secret redaction, config-hash stability, the readiness gate label
+ladder, missing-data blocks readiness, and the no-order-placement
+guarantee).
+
 ## News
 - [2026-04] **TradingAgents v0.2.4** released with structured-output agents (Research Manager, Trader, Portfolio Manager), LangGraph checkpoint resume, persistent decision log, DeepSeek/Qwen/GLM/Azure provider support, Docker, and a Windows UTF-8 encoding fix. See [CHANGELOG.md](CHANGELOG.md) for the full list.
 - [2026-03] **TradingAgents v0.2.3** released with multi-language support, GPT-5.4 family models, unified model catalog, backtesting date fidelity, and proxy support.

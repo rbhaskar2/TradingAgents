@@ -498,7 +498,9 @@ def test_write_trade_plan_round_trips_json(tmp_path):
     assert data["status"] in (STATUS_TRADE, STATUS_WATCHLIST)
     assert data["no_orders_placed"] is True
     assert data["disclaimer"] == DISCLAIMER
-    assert data["backtest"]["status"] == "not_run"
+    # Phase 3: with no historical signals supplied, the backtest is
+    # ``not_applicable`` rather than the legacy ``not_run`` stub.
+    assert data["backtest"]["status"] in ("not_run", "not_applicable")
 
 
 def test_decision_from_run_payload_handles_full_shape():
